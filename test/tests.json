@@ -1,0 +1,179 @@
+{
+  "counts": {
+    "fail": 0,
+    "known_failure": 9,
+    "pass": 29
+  },
+  "results": {
+    "F01": {
+      "name": "a new task is pending",
+      "status": "pass"
+    },
+    "F02": {
+      "name": "Await yields until the result arrives, then returns it",
+      "status": "pass"
+    },
+    "F03": {
+      "name": "every waiter resumes with the result",
+      "status": "pass"
+    },
+    "F04": {
+      "name": "Await on a finished task returns at once",
+      "status": "pass"
+    },
+    "F05": {
+      "name": "Cancel wakes waiters with nil, and a late result is ignored",
+      "status": "pass"
+    },
+    "F06": {
+      "name": "Cancel after completion changes nothing",
+      "status": "pass"
+    },
+    "F07": {
+      "name": "OnComplete fires once, before or after the result",
+      "status": "pass"
+    },
+    "F08": {
+      "error": "C:\\Users\\Sagep\\OneDrive\\Documents\\RojoProjects\\Nimbus-Parallel-Flow\\test/spec:350: fired 1 of 2 callbacks",
+      "known": "OnComplete keeps only the last callback",
+      "name": "every OnComplete callback fires",
+      "status": "known_failure"
+    },
+    "F09": {
+      "name": "OnComplete returns the task for chaining",
+      "status": "pass"
+    },
+    "R01": {
+      "name": "every Roblox type Lune can build round-trips exactly",
+      "status": "pass"
+    },
+    "R02": {
+      "name": "Roblox types nested in tables keep their place",
+      "status": "pass"
+    },
+    "R03": {
+      "name": "long arrays of Vector3 and CFrame round-trip",
+      "status": "pass"
+    },
+    "R04": {
+      "name": "a Region3 keeps its CFrame and Size",
+      "status": "pass"
+    },
+    "R05": {
+      "name": "PhysicalProperties keep their five values",
+      "status": "pass"
+    },
+    "R06": {
+      "error": "C:\\Users\\Sagep\\OneDrive\\Documents\\RojoProjects\\Nimbus-Parallel-Flow\\test/spec:238: got number:1280",
+      "known": "the EnumItem codec decodes to its Value number, not the EnumItem",
+      "name": "an EnumItem decodes to the same EnumItem",
+      "status": "known_failure"
+    },
+    "R07": {
+      "name": "a ColorSequence and NumberSequence with 20 keypoints round-trip",
+      "status": "pass"
+    },
+    "S01": {
+      "name": "numbers keep their exact value",
+      "status": "pass"
+    },
+    "S02": {
+      "error": "C:\\Users\\Sagep\\OneDrive\\Documents\\RojoProjects\\Nimbus-Parallel-Flow\\test/spec:31: -0 decoded as +0",
+      "known": "-0 takes the int32 path and decodes as +0",
+      "name": "negative zero keeps its sign",
+      "status": "known_failure"
+    },
+    "S03": {
+      "name": "strings, including empty, binary and large ones",
+      "status": "pass"
+    },
+    "S04": {
+      "name": "booleans and nil",
+      "status": "pass"
+    },
+    "S05": {
+      "name": "buffers keep their bytes",
+      "status": "pass"
+    },
+    "S06": {
+      "name": "arrays of every size and element type",
+      "status": "pass"
+    },
+    "S07": {
+      "name": "dictionaries with string, number and boolean keys",
+      "status": "pass"
+    },
+    "S08": {
+      "error": "C:\\Users\\Sagep\\OneDrive\\Documents\\RojoProjects\\Nimbus-Parallel-Flow\\test/spec:77: mixed table: got {1=number:1, 2=number:2, 3=number:3}, expected {1=number:1, 2=number:2, 3=number:3, 10=string:far, label=string:kept}",
+      "known": "a table with #t > 0 is encoded as an array, so its other keys are dropped",
+      "name": "mixed tables keep their string keys",
+      "status": "known_failure"
+    },
+    "S09": {
+      "error": "Serializer.luau:124: invalid argument #3 to 'writef64' (number expected, got string)",
+      "known": "arrays longer than 8 that start with a number are assumed to hold only numbers",
+      "name": "long arrays that start with a number but hold other values",
+      "status": "known_failure"
+    },
+    "S10": {
+      "error": "TypeCodecs.luau:72: attempt to index number with 'X'",
+      "known": "arrays longer than 8 that start with a Vector3 are assumed to hold only Vector3s",
+      "name": "long arrays that start with a Vector3 but hold other values",
+      "status": "known_failure"
+    },
+    "S11": {
+      "error": "Serializer.luau:124: invalid argument #3 to 'writef64' (number expected, got table)",
+      "known": "random arrays hit the same number-array assumption as S09",
+      "name": "random nested values survive a round trip (2000 cases)",
+      "status": "known_failure"
+    },
+    "S12": {
+      "name": "slices of an array",
+      "status": "pass"
+    },
+    "S13": {
+      "name": "slices of same-shaped records use the record layout and round-trip",
+      "status": "pass"
+    },
+    "S14": {
+      "name": "slices of differently shaped records fall back to an array",
+      "status": "pass"
+    },
+    "S15": {
+      "name": "values the serializer can't encode are reported and sent as nil",
+      "status": "pass"
+    },
+    "S16": {
+      "name": "packNumbers and packVector3s lay values out back to back",
+      "status": "pass"
+    },
+    "S17": {
+      "name": "estimateSize never undercounts plain values",
+      "status": "pass"
+    },
+    "S18": {
+      "error": "C:\\Users\\Sagep\\OneDrive\\Documents\\RojoProjects\\Nimbus-Parallel-Flow\\test/spec:166: cyclic table overflowed the stack: Serializer.luau:84: stack overflow",
+      "known": "no cycle check: a self-referencing table recurses until the stack overflows",
+      "name": "a table that contains itself is rejected with an error, not a crash",
+      "status": "known_failure"
+    },
+    "T01": {
+      "name": "register rejects a codec without stride, encode or decode",
+      "status": "pass"
+    },
+    "T02": {
+      "name": "get and has",
+      "status": "pass"
+    },
+    "T03": {
+      "error": "C:\\Users\\Sagep\\OneDrive\\Documents\\RojoProjects\\Nimbus-Parallel-Flow\\test/spec:274: the new 4-byte codec was not used (9 bytes)",
+      "known": "Serializer copies the codec registry once at load, so later register() calls are ignored",
+      "name": "a codec registered after the serializer loaded is used by it",
+      "status": "known_failure"
+    },
+    "T04": {
+      "name": "two VMs that load the library assign the same type ids",
+      "status": "pass"
+    }
+  }
+}

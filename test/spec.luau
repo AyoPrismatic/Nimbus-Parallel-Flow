@@ -1,0 +1,358 @@
+-- Offline spec for the parts of the library that run outside Roblox: Serializer, TypeCodecs and PFTask.
+-- Pools, Actors and the Engine need Studio (see the README's testing notes).
+local H = require("./harness")
+local R = H.roblox
+local test, same, expectSame = H.test, H.same, H.expectSame
+
+local Serializer, TypeCodecs = H.fresh()
+local PFTask = H.load("PFTask.luau")
+
+-- Upstream bugs found by this spec at 542f0fb. Each test stays, marked, until its fix lands.
+H.known("S02", "-0 takes the int32 path and decodes as +0")
+H.known("S08", "a table with #t > 0 is encoded as an array, so its other keys are dropped")
+H.known("S09", "arrays longer than 8 that start with a number are assumed to hold only numbers")
+H.known("S10", "arrays longer than 8 that start with a Vector3 are assumed to hold only Vector3s")
+H.known("S11", "random arrays hit the same number-array assumption as S09")
+H.known("S18", "no cycle check: a self-referencing table recurses until the stack overflows")
+H.known("R06", "the EnumItem codec decodes to its Value number, not the EnumItem")
+H.known("T03", "Serializer copies the codec registry once at load, so later register() calls are ignored")
+H.known("F08", "OnComplete keeps only the last callback")
+
+-- Serializer: Luau values ------------------------------------------------------------------------------------------
+
+test("S01", "numbers keep their exact value", function()
+	for _, n in {0, 1, -1, 7, 2^31 - 1, -2^31, 2^31, -2^31 - 1, 0.5, -0.25, 1e300, -1e-300, 2^53, math.huge, -math.huge, 0/0} do
+		expectSame(H.roundTrip(Serializer, n), n, tostring(n))
+	end
+end)
+
+test("S02", "negative zero keeps its sign", function()
+	local z = H.roundTrip(Serializer, -0)
+	assert(z == 0 and 1 / z == -math.huge, "-0 decoded as +0")
+end)
+
+test("S03", "strings, including empty, binary and large ones", function()
+	local binary = {}
+	for i = 0, 255 do binary[i + 1] = string.char(i) end
+	for _, s in {"", "a", "hello world", table.concat(binary), string.rep("xyz", 40000)} do
+		expectSame(H.roundTrip(Serializer, s), s, "string of " .. #s)
+	end
+end)
+
+test("S04", "booleans and nil", function()
+	expectSame(H.roundTrip(Serializer, true), true)
+	expectSame(H.roundTrip(Serializer, false), false)
+	assert(H.roundTrip(Serializer, nil) == nil)
+end)
+
+test("S05", "buffers keep their bytes", function()
+	for _, n in {0, 1, 4096, 20000} do
+		local b = buffer.create(n)
+		for i = 0, n - 1 do buffer.writeu8(b, i, (i * 31) % 256) end
+		expectSame(H.roundTrip(Serializer, b), b, "buffer of " .. n)
+	end
+end)
+
+test("S06", "arrays of every size and element type", function()
+	local cases = {
+		{}, {1}, {1, 2, 3}, {1, 2, 3, 4, 5, 6, 7, 8}, {1, 2, 3, 4, 5, 6, 7, 8, 9},
+		{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}, {true, false, true}, {{1}, {2, {3}}, {}},
+	}
+	local big = table.create(10000)
+	for i = 1, 10000 do big[i] = i * 0.5 end
+	table.insert(cases, big)
+	for i, case in cases do expectSame(H.roundTrip(Serializer, case), case, "array case " .. i) end
+end)
+
+test("S07", "dictionaries with string, number and boolean keys", function()
+	local cases = {
+		{a = 1}, {a = {b = {c = "deep"}}}, {[1.5] = "x", [-3] = "y"}, {[true] = 1, [false] = 2},
+		{[2] = "two", [5] = "five"}, {name = "n", list = {1, 2, 3}, nested = {x = 1}},
+	}
+	for i, case in cases do expectSame(H.roundTrip(Serializer, case), case, "dictionary case " .. i) end
+end)
+
+test("S08", "mixed tables keep their string keys", function()
+	local t = {1, 2, 3, label = "kept", [10] = "far"}
+	expectSame(H.roundTrip(Serializer, t), t, "mixed table")
+end)
+
+test("S09", "long arrays that start with a number but hold other values", function()
+	local t = {1, 2, 3, 4, 5, 6, 7, 8, 9, "ten"}
+	expectSame(H.roundTrip(Serializer, t), t, "numbers then a string")
+end)
+
+test("S10", "long arrays that start with a Vector3 but hold other values", function()
+	local t = {}
+	for i = 1, 9 do t[i] = R.Vector3.new(i, 0, 0) end
+	t[10] = 5
+	expectSame(H.roundTrip(Serializer, t), t, "Vector3s then a number")
+end)
+
+test("S11", "random nested values survive a round trip (2000 cases)", function()
+	local seed = 12345
+	local function rand(n)
+		seed = (seed * 1103515245 + 12345) % 2147483648
+		return seed % n
+	end
+	local function value(depth)
+		local kind = rand(if depth > 3 then 5 else 7)
+		if kind == 0 then return rand(2) == 1
+		elseif kind == 1 then return rand(2000000) - 1000000
+		elseif kind == 2 then return (rand(100000) - 50000) / 64
+		elseif kind == 3 then return string.rep(string.char(97 + rand(26)), rand(20))
+		elseif kind == 4 then return rand(3) * 2^40 + 0.5
+		elseif kind == 5 then
+			local t = {}
+			for i = 1, rand(12) do t[i] = value(depth + 1) end
+			return t
+		else
+			local t = {}
+			for _ = 1, rand(6) do t["k" .. rand(50)] = value(depth + 1) end
+			return t
+		end
+	end
+	for i = 1, 2000 do
+		local v = value(0)
+		expectSame(H.roundTrip(Serializer, v), v, "random case " .. i)
+	end
+end)
+
+test("S12", "slices of an array", function()
+	local t = {10, 20, 30, 40, 50}
+	expectSame(Serializer.decode(Serializer.encode(t, 2, 4)), {20, 30, 40}, "slice 2..4")
+	expectSame(Serializer.decode(Serializer.encode(t, 5, 5)), {50}, "slice 5..5")
+end)
+
+test("S13", "slices of same-shaped records use the record layout and round-trip", function()
+	local rows = {}
+	for i = 1, 20 do rows[i] = {id = i, name = "n" .. i, alive = i % 2 == 0} end
+	local encoded = Serializer.encode(rows, 3, 12)
+	assert(buffer.readu8(encoded, 0) == 14, "expected the record (T_SMAP) layout")
+	local expected = table.move(rows, 3, 12, 1, {})
+	expectSame(Serializer.decode(encoded), expected, "records 3..12")
+end)
+
+test("S14", "slices of differently shaped records fall back to an array", function()
+	local rows = {{a = 1}, {a = 2, b = 3}, {c = 4}}
+	expectSame(Serializer.decode(Serializer.encode(rows, 1, 3)), rows, "mixed records")
+end)
+
+test("S15", "values the serializer can't encode are reported and sent as nil", function()
+	local v = Serializer.decode(Serializer.encode(function() end))
+	assert(v == nil, "a function decoded to a value")
+	assert(#H.warnings == 1 and string.find(H.warnings[1], "unsupported type"), "no warning for an unsupported value")
+end)
+
+test("S16", "packNumbers and packVector3s lay values out back to back", function()
+	local n = Serializer.packNumbers({1.5, -2, 3})
+	assert(buffer.len(n) == 24 and buffer.readf64(n, 8) == -2, "packNumbers")
+	local v = Serializer.packVector3s({R.Vector3.new(1, 2, 3), R.Vector3.new(4, 5, 6)})
+	assert(buffer.len(v) == 24 and buffer.readf32(v, 12) == 4 and buffer.readf32(v, 20) == 6, "packVector3s")
+end)
+
+test("S17", "estimateSize never undercounts plain values", function()
+	for _, v in {1, 2^40, true, "hello", {1, 2, 3}, {a = {b = "c"}}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, buffer.create(64)} do
+		local actual = buffer.len(Serializer.encode(v))
+		assert(Serializer.estimateSize(v) >= actual, "estimate below " .. actual .. " for " .. H.show(v))
+	end
+end)
+
+test("S18", "a table that contains itself is rejected with an error, not a crash", function()
+	local t = {}
+	t.self = t
+	local ok, err = pcall(Serializer.encode, t)
+	assert(not ok, "a cyclic table encoded")
+	assert(not string.find(tostring(err), "stack overflow"), "cyclic table overflowed the stack: " .. tostring(err))
+end)
+
+-- Serializer: Roblox types ------------------------------------------------------------------------------------------
+
+-- Values chosen to be exact in 32-bit floats, so equality is exact.
+local roblox = {
+	Vector2 = R.Vector2.new(1.5, -2.25),
+	Vector2int16 = R.Vector2int16.new(-300, 32000),
+	Vector3 = R.Vector3.new(1.5, -2.25, 1024),
+	Vector3int16 = R.Vector3int16.new(-1, 2, 32767),
+	CFrame = R.CFrame.fromMatrix(R.Vector3.new(1, 2, 3), R.Vector3.new(0, 0, -1), R.Vector3.new(0, 1, 0), R.Vector3.new(1, 0, 0)),
+	Color3 = R.Color3.new(0.5, 0.25, 1),
+	UDim = R.UDim.new(0.5, -12),
+	UDim2 = R.UDim2.new(0.5, 10, 0.25, -5),
+	Rect = R.Rect.new(1, 2, 3.5, 4.5),
+	Ray = R.Ray.new(R.Vector3.new(1, 2, 3), R.Vector3.new(0, -1, 0)),
+	Region3int16 = R.Region3int16.new(R.Vector3int16.new(-4, 0, 2), R.Vector3int16.new(8, 16, 32)),
+	NumberRange = R.NumberRange.new(1, 2.5),
+	BrickColor = R.BrickColor.new("Bright red"),
+	Axes = R.Axes.new(R.Enum.Axis.X, R.Enum.Axis.Z),
+	Faces = R.Faces.new(R.Enum.NormalId.Top, R.Enum.NormalId.Left, R.Enum.NormalId.Back),
+	ColorSequenceKeypoint = R.ColorSequenceKeypoint.new(0.5, R.Color3.new(1, 0.5, 0)),
+	NumberSequenceKeypoint = R.NumberSequenceKeypoint.new(0.5, 2, 0.25),
+	ColorSequence = R.ColorSequence.new({
+		R.ColorSequenceKeypoint.new(0, R.Color3.new(1, 0, 0)), R.ColorSequenceKeypoint.new(0.5, R.Color3.new(0, 1, 0)),
+		R.ColorSequenceKeypoint.new(1, R.Color3.new(0, 0, 1)),
+	}),
+	NumberSequence = R.NumberSequence.new({
+		R.NumberSequenceKeypoint.new(0, 1, 0), R.NumberSequenceKeypoint.new(0.5, 2, 0.5), R.NumberSequenceKeypoint.new(1, 3, 0),
+	}),
+}
+
+test("R01", "every Roblox type Lune can build round-trips exactly", function()
+	for name, v in roblox do
+		local got = H.roundTrip(Serializer, v)
+		assert(typeof(got) == typeof(v) and got == v, name .. ": got " .. tostring(got) .. ", expected " .. tostring(v))
+	end
+end)
+
+test("R02", "Roblox types nested in tables keep their place", function()
+	local t = {pos = roblox.Vector3, frames = {roblox.CFrame, roblox.CFrame}, colors = {roblox.Color3}, ui = roblox.UDim2}
+	local got = H.roundTrip(Serializer, t)
+	assert(got.pos == t.pos and got.frames[2] == t.frames[2] and got.colors[1] == t.colors[1] and got.ui == t.ui)
+end)
+
+test("R03", "long arrays of Vector3 and CFrame round-trip", function()
+	local v, c = {}, {}
+	for i = 1, 50 do
+		v[i] = R.Vector3.new(i, -i, i / 4)
+		c[i] = R.CFrame.new(i, 0, -i)
+	end
+	local gv, gc = H.roundTrip(Serializer, v), H.roundTrip(Serializer, c)
+	for i = 1, 50 do assert(gv[i] == v[i] and gc[i] == c[i], "element " .. i) end
+end)
+
+test("R04", "a Region3 keeps its CFrame and Size", function()
+	local r = R.Region3.new(R.Vector3.new(-2, 0, 4), R.Vector3.new(6, 8, 12))
+	local got = H.roundTrip(Serializer, r)
+	assert(typeof(got) == "Region3" and got.CFrame == r.CFrame and got.Size == r.Size, "Region3 changed")
+end)
+
+test("R05", "PhysicalProperties keep their five values", function()
+	local p = R.PhysicalProperties.new(0.5, 0.25, 0.75, 2, 4)
+	local got = H.roundTrip(Serializer, p)
+	assert(got.Density == p.Density and got.Friction == p.Friction and got.Elasticity == p.Elasticity
+		and got.FrictionWeight == p.FrictionWeight and got.ElasticityWeight == p.ElasticityWeight, "PhysicalProperties changed")
+end)
+
+test("R06", "an EnumItem decodes to the same EnumItem", function()
+	local e = R.Enum.Material.Grass
+	local got = H.roundTrip(Serializer, e)
+	assert(got == e, "got " .. H.show(got))
+end)
+
+test("R07", "a ColorSequence and NumberSequence with 20 keypoints round-trip", function()
+	local c, n = {}, {}
+	for i = 0, 19 do
+		c[i + 1] = R.ColorSequenceKeypoint.new(i / 19, R.Color3.new(i / 32, 0.5, 1 - i / 32))
+		n[i + 1] = R.NumberSequenceKeypoint.new(i / 19, i, 0)
+	end
+	local cs, ns = R.ColorSequence.new(c), R.NumberSequence.new(n)
+	local got = H.roundTrip(Serializer, {cs, ns, "after"})
+	assert(#got[1].Keypoints == 20 and #got[2].Keypoints == 20 and got[3] == "after", "sequence lengths or offsets wrong")
+end)
+
+-- TypeCodecs -------------------------------------------------------------------------------------------------------
+
+test("T01", "register rejects a codec without stride, encode or decode", function()
+	assert(not pcall(TypeCodecs.register, "Broken", {stride = 4, encode = function() end}))
+	assert(not pcall(TypeCodecs.register, "Broken", {encode = function() end, decode = function() end}))
+end)
+
+test("T02", "get and has", function()
+	assert(TypeCodecs.has("Vector3") and not TypeCodecs.has("Nope"))
+	assert(TypeCodecs.get("CFrame").stride == 48)
+	assert(not pcall(TypeCodecs.get, "Nope"))
+end)
+
+test("T03", "a codec registered after the serializer loaded is used by it", function()
+	local S, C = H.fresh()
+	-- Stand-in for a datatype without a built-in codec: overwrite one so typeof() can route to it.
+	C.register("NumberRange", {
+		stride = 4,
+		encode = function(b, o, v) buffer.writef32(b, o, v.Min) end,
+		decode = function(b, o) return R.NumberRange.new(buffer.readf32(b, o)) end,
+	})
+	local encoded = S.encode(R.NumberRange.new(3, 9))
+	assert(buffer.len(encoded) == 5, "the new 4-byte codec was not used (" .. buffer.len(encoded) .. " bytes)")
+end)
+
+test("T04", "two VMs that load the library assign the same type ids", function()
+	local A = H.fresh()
+	local B = H.fresh()
+	for name, v in roblox do
+		assert(buffer.readu8(A.encode(v), 0) == buffer.readu8(B.encode(v), 0), "id differs for " .. name)
+	end
+end)
+
+-- PFTask (Future) --------------------------------------------------------------------------------------------------
+
+test("F01", "a new task is pending", function()
+	local t = PFTask.new(1)
+	assert(t.id == 1 and not t:IsCompleted() and not t:IsCancelled() and t.result == nil)
+end)
+
+test("F02", "Await yields until the result arrives, then returns it", function()
+	local t, got, resumed = PFTask.new(1), nil, false
+	H.task.spawn(function() got = t:Await(); resumed = true end)
+	assert(not resumed, "Await returned before the result")
+	t:_finish("done", true)
+	H.task.wait()
+	assert(resumed and got == "done" and t:IsCompleted() and t.ok == true)
+end)
+
+test("F03", "every waiter resumes with the result", function()
+	local t, got = PFTask.new(1), {}
+	for i = 1, 3 do H.task.spawn(function() got[i] = t:Await() end) end
+	H.task.spawn(function() t:Wait(); got[4] = "waited" end)
+	t:_finish(42, true)
+	H.task.wait()
+	expectSame(got, {42, 42, 42, "waited"})
+end)
+
+test("F04", "Await on a finished task returns at once", function()
+	local t = PFTask.new(1)
+	t:_finish({1, 2}, true)
+	expectSame(t:Await(), {1, 2})
+end)
+
+test("F05", "Cancel wakes waiters with nil, and a late result is ignored", function()
+	local t, got, resumed = PFTask.new(1), "unset", false
+	H.task.spawn(function() got = t:Await(); resumed = true end)
+	t:Cancel()
+	H.task.wait()
+	assert(resumed and got == nil and t:IsCancelled(), "waiter not released by Cancel")
+	t:_finish("late", true)
+	assert(not t:IsCompleted() and t.result == nil, "a late result was accepted")
+end)
+
+test("F06", "Cancel after completion changes nothing", function()
+	local t = PFTask.new(1)
+	t:_finish("v", true)
+	t:Cancel()
+	assert(t:IsCompleted() and not t:IsCancelled() and t:Await() == "v")
+end)
+
+test("F07", "OnComplete fires once, before or after the result", function()
+	local before, after = {}, {}
+	local t = PFTask.new(1)
+	t:OnComplete(function(r, ok) table.insert(before, {r, ok}) end)
+	t:_finish("x", false)
+	t:OnComplete(function(r, ok) table.insert(after, {r, ok}) end)
+	H.task.wait()
+	expectSame(before, {{"x", false}}, "registered before")
+	expectSame(after, {{"x", false}}, "registered after")
+end)
+
+test("F08", "every OnComplete callback fires", function()
+	local t, fired = PFTask.new(1), 0
+	t:OnComplete(function() fired += 1 end)
+	t:OnComplete(function() fired += 1 end)
+	t:_finish(1, true)
+	H.task.wait()
+	assert(fired == 2, "fired " .. fired .. " of 2 callbacks")
+end)
+
+test("F09", "OnComplete returns the task for chaining", function()
+	local t = PFTask.new(1)
+	assert(t:OnComplete(function() end) == t)
+end)
+
+H.finish()

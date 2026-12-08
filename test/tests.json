@@ -2,9 +2,33 @@
   "counts": {
     "fail": 0,
     "known_failure": 0,
-    "pass": 40
+    "pass": 47
   },
   "results": {
+    "C01": {
+      "name": "DateTime keeps timestamps before 1970",
+      "status": "pass"
+    },
+    "C02": {
+      "name": "FloatCurveKey keeps its interpolation mode and tangents",
+      "status": "pass"
+    },
+    "C03": {
+      "name": "RotationCurveKey keeps its rotation (not transposed), mode and tangents",
+      "status": "pass"
+    },
+    "C04": {
+      "name": "PathWaypoint keeps its Label",
+      "status": "pass"
+    },
+    "C05": {
+      "name": "a Region3 is 25 bytes and carries nothing left over from an earlier encode",
+      "status": "pass"
+    },
+    "C06": {
+      "name": "a variable-length codec without size() is refused",
+      "status": "pass"
+    },
     "F01": {
       "name": "a new task is pending",
       "status": "pass"
@@ -39,6 +63,10 @@
     },
     "F09": {
       "name": "OnComplete returns the task for chaining",
+      "status": "pass"
+    },
+    "F10": {
+      "name": "Cancel drops the callbacks it can never run",
       "status": "pass"
     },
     "R01": {

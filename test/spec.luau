@@ -375,4 +375,75 @@ test("F09", "OnComplete returns the task for chaining", function()
 	assert(t:OnComplete(function() end) == t)
 end)
 
+-- Codecs for datatypes Lune doesn't have, checked through stand-ins with the same constructors and fields.
+local stubs = {
+	DateTime = {fromUnixTimestampMillis = function(ms) return {UnixTimestampMillis = ms} end},
+	FloatCurveKey = {new = function(t, v, i) return {Time = t, Value = v, Interpolation = i, LeftTangent = 0, RightTangent = 0} end},
+	RotationCurveKey = {new = function(t, cf, i) return {Time = t, Value = cf, Interpolation = i, LeftTangent = 0, RightTangent = 0} end},
+	PathWaypoint = {new = function(pos, action, label) return {Position = pos, Action = action, Label = label or ""} end},
+}
+local _, StubCodecs = H.fresh(stubs)
+local function codecRoundTrip(name, value)
+	local codec = StubCodecs.get(name)
+	local size = if codec.stride > 0 then codec.stride else codec.size(value)
+	local b = buffer.create(size)
+	codec.encode(b, 0, value)
+	local got, used = codec.decode(b, 0)
+	if codec.stride == 0 then assert(used == size, name .. " read " .. tostring(used) .. " of " .. size .. " bytes") end
+	return got
+end
+
+test("C01", "DateTime keeps timestamps before 1970", function()
+	for _, ms in {0, -1, 1733700000123, -62135596800000, 253402300799999} do
+		local got = codecRoundTrip("DateTime", stubs.DateTime.fromUnixTimestampMillis(ms))
+		assert(got.UnixTimestampMillis == ms, ms .. " came back as " .. tostring(got.UnixTimestampMillis))
+	end
+end)
+
+test("C02", "FloatCurveKey keeps its interpolation mode and tangents", function()
+	for _, mode in {R.Enum.KeyInterpolationMode.Constant, R.Enum.KeyInterpolationMode.Linear, R.Enum.KeyInterpolationMode.Cubic} do
+		local key = stubs.FloatCurveKey.new(1.5, -2, mode)
+		key.LeftTangent, key.RightTangent = 0.25, -0.5
+		local got = codecRoundTrip("FloatCurveKey", key)
+		assert(got.Interpolation == mode and got.Time == 1.5 and got.Value == -2, "mode " .. tostring(mode))
+		assert(got.LeftTangent == 0.25 and got.RightTangent == -0.5, "tangents lost")
+	end
+end)
+
+test("C03", "RotationCurveKey keeps its rotation (not transposed), mode and tangents", function()
+	local rot = R.CFrame.Angles(0.3, 0.7, -0.2)
+	local key = stubs.RotationCurveKey.new(2, rot, R.Enum.KeyInterpolationMode.Linear)
+	key.LeftTangent, key.RightTangent = 1, 2
+	local got = codecRoundTrip("RotationCurveKey", key)
+	local a, b = {rot:GetComponents()}, {got.Value:GetComponents()}
+	for i = 4, 12 do assert(math.abs(a[i] - b[i]) < 1e-6, "component " .. i .. ": " .. a[i] .. " vs " .. b[i]) end
+	assert(got.Interpolation == R.Enum.KeyInterpolationMode.Linear and got.Time == 2, "mode or time lost")
+	assert(got.LeftTangent == 1 and got.RightTangent == 2, "tangents lost")
+end)
+
+test("C04", "PathWaypoint keeps its Label", function()
+	local wp = stubs.PathWaypoint.new(R.Vector3.new(1, 2, 3), R.Enum.PathWaypointAction.Jump, "Ladder")
+	local got = codecRoundTrip("PathWaypoint", wp)
+	assert(got.Label == "Ladder" and got.Action == R.Enum.PathWaypointAction.Jump and got.Position == wp.Position, H.show(got))
+end)
+
+test("C05", "a Region3 is 25 bytes and carries nothing left over from an earlier encode", function()
+	Serializer.encode(string.rep("SECRET", 1000))
+	local encoded = Serializer.encode(R.Region3.new(R.Vector3.new(0, 0, 0), R.Vector3.new(2, 2, 2)))
+	assert(buffer.len(encoded) == 25, "Region3 took " .. buffer.len(encoded) .. " bytes")
+	assert(not string.find(buffer.tostring(encoded), "SECRET"), "stale bytes from the previous encode")
+end)
+
+test("C06", "a variable-length codec without size() is refused", function()
+	local _, C = H.fresh()
+	assert(not pcall(C.register, "Broken", {stride = 0, encode = function() end, decode = function() end}))
+end)
+
+test("F10", "Cancel drops the callbacks it can never run", function()
+	local t = PFTask.new(1)
+	t:OnComplete(function() end)
+	t:Cancel()
+	assert(t._onComplete == nil, "a cancelled task kept its callbacks")
+end)
+
 H.finish()

@@ -23,7 +23,7 @@ for i, name in INJECTED do HEADER ..= (if i > 1 then ", " else "") .. "_G.__PF_C
 HEADER ..= "; "
 
 -- Loads one module file as a ModuleScript would run: `script.Parent.<Name>` resolves to the given siblings.
-function H.load(file: string, siblings: {[string]: any}?)
+function H.load(file: string, siblings: {[string]: any}?, extra: {[string]: any}?)
 	local source = fs.readFile(SRC .. file)
 	local ctx = {
 		script = {Parent = siblings or {}},
@@ -32,16 +32,26 @@ function H.load(file: string, siblings: {[string]: any}?)
 		warn = function(...) table.insert(H.warnings, table.concat({...}, " ")) end,
 	}
 	for _, name in ROBLOX_TYPES do ctx[name] = roblox[name] end
+	local header = HEADER
+	if extra then
+		header = "local " .. table.concat(INJECTED, ", ")
+		for name, value in extra do ctx[name] = value; header ..= ", " .. name end
+		header ..= " = "
+		local i = 0
+		for _, name in INJECTED do i += 1; header ..= (if i > 1 then ", " else "") .. "_G.__PF_CTX." .. name end
+		for name in extra do header ..= ", _G.__PF_CTX." .. name end
+		header ..= "; "
+	end
 	-- Any custom environment (setfenv or luau.load's) turns off builtin fastcalls, which would make benchmarks
 	-- several times slower than Roblox. So the Roblox globals arrive as locals on line 1 and the default
 	-- environment stays in place.
 	_G.__PF_CTX = ctx
-	return luau.load(HEADER .. source, {debugName = file})()
+	return luau.load(header .. source, {debugName = file})()
 end
 
 -- A fresh TypeCodecs + Serializer pair, like one VM requiring the library.
-function H.fresh()
-	local TypeCodecs = H.load("TypeCodecs.luau")
+function H.fresh(extra: {[string]: any}?)
+	local TypeCodecs = H.load("TypeCodecs.luau", nil, extra)
 	local Serializer = H.load("Serializer.luau", {TypeCodecs = TypeCodecs})
 	return Serializer, TypeCodecs
 end

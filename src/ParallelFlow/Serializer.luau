@@ -38,8 +38,14 @@ local function acquire(): EncState
 	return { buf = buffer.create(4096), size = 4096, pos = 0, seen = {} }
 end
 
+-- Pooled states keep at most this much scratch, so one large encode doesn't pin its peak in every VM.
+local MAX_POOLED_BYTES = 1024 * 1024
+
 local function release(st: EncState)
 	if #freeStates < 8 then -- cap pooled buffers
+		if st.size > MAX_POOLED_BYTES then
+			st.buf, st.size = buffer.create(4096), 4096
+		end
 		freeStates[#freeStates + 1] = st
 	end
 end
@@ -212,15 +218,15 @@ local function write(st, v, depth: number)
 				codec.encode(st.buf, st.pos + 1, v)
 				st.pos += 1 + stride
 			else
-				-- variable length (sequences): one count byte, then 16 (color) or 12 (number) bytes per keypoint
-				local size = #(v :: any).Keypoints * (if typeName == "ColorSequence" then 16 else 12)
-				grow(st, 2 + size)
+				-- variable length: the codec says how many bytes it writes
+				local size = codec.size(v)
+				grow(st, 1 + size)
 				buffer.writeu8(st.buf, st.pos, info.id)
 				codec.encode(st.buf, st.pos + 1, v)
-				st.pos += 2 + size
+				st.pos += 1 + size
 			end
-		elseif codec and codec.stride > 0 and #typeName < 256 then
-			local stride = codec.stride
+		elseif codec and #typeName < 256 then
+			local stride = if codec.stride > 0 then codec.stride else codec.size(v)
 			local len = #typeName
 			grow(st, 6 + len + stride)
 			buffer.writeu8(st.buf, st.pos, T_CUSTOM)
@@ -313,8 +319,8 @@ local function read(buf, offset)
 		local stride = buffer.readu32(buf, offset + 1 + len)
 		offset += 5 + len
 		local codec = registry[name]
-		if codec and codec.stride == stride then
-			return codec.decode(buf, offset), offset + stride
+		if codec and (codec.stride == stride or codec.stride == 0) then
+			return (codec.decode(buf, offset)), offset + stride
 		end
 		warn("no matching codec for " .. name .. "; register it in every VM that decodes it")
 		return nil, offset + stride
@@ -323,14 +329,14 @@ local function read(buf, offset)
 		local info = idToCodec[id]
 		local codec = info and registry[info.name]
 		if codec then
-			local res = codec.decode(buf, offset)
+			local res, used = codec.decode(buf, offset)
 			local stride = codec.stride
 			if stride > 0 then
 				offset += stride
+			elseif type(used) == "number" then
+				offset += used -- variable length: decode says how much it read
 			else
-				-- variable length offset reconstruction
-				local count = buffer.readu8(buf, offset)
-				offset += 1 + count * (if info.name == "ColorSequence" then 16 else 12)
+				error("Serializer: variable-length codec " .. info.name .. " must return the bytes it read", 0)
 			end
 			return res, offset
 		end
@@ -431,9 +437,8 @@ function lib.estimateSize(v)
 		local typeName = typeof(v)
 		local codec = registry[typeName]
 		if codec then
-			if codec.stride > 0 then return (if typeMap[typeName] then 1 else 6 + #typeName) + codec.stride end
-			if typeName == "ColorSequence" then return 2 + #(v :: any).Keypoints * 16 end
-			if typeName == "NumberSequence" then return 2 + #(v :: any).Keypoints * 12 end
+			local size = if codec.stride > 0 then codec.stride else codec.size(v)
+			return (if typeMap[typeName] then 1 else 6 + #typeName) + size
 		end
 	end
 	return 1

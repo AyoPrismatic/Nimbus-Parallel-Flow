@@ -30,6 +30,7 @@ end
 function Task:Cancel()
 	if self.completed then return end
 	self.cancelled = true
+	self._onComplete = nil -- a cancelled task never settles, so its callbacks can't run
 	wake(self) -- unblock anyone waiting
 end
 

@@ -7,13 +7,19 @@ local registry: {[string]: {
 	decode: (buf: buffer, offset: number) -> any,
 }} = {}
 
+-- A codec with stride 0 is variable length: it also needs size(value) -> bytes, and its decode returns
+-- (value, bytesRead).
 function TypeCodecs.register(name: string, codec: {
 	stride: number,
 	encode: (buf: buffer, offset: number, value: any) -> (),
 	decode: (buf: buffer, offset: number) -> any,
+	size: ((value: any) -> number)?,
 })
 	if not (codec.stride and codec.encode and codec.decode) then 
 		error("missing codec parts for: " .. name)
+	end
+	if codec.stride == 0 and not codec.size then
+		error("a variable-length codec (stride 0) needs size(value): " .. name)
 	end
 	
 	if registry[name] then
@@ -224,7 +230,7 @@ TypeCodecs.register("Ray", {
 })
 
 TypeCodecs.register("Region3", {
-	stride = 48,
+	stride = 24,
 	encode = function(buf, offset, r: Region3)
 		local min = r.CFrame.Position - r.Size * 0.5
 		local max = r.CFrame.Position + r.Size * 0.5
@@ -390,15 +396,12 @@ TypeCodecs.register("UniqueId", {
 
 TypeCodecs.register("DateTime", {
 	stride = 8,
+	-- milliseconds as one f64: exact for every DateTime, before 1970 too
 	encode = function(buf, offset, d: DateTime)
-		local ms = d.UnixTimestampMillis
-		buffer.writeu32(buf, offset,     ms % 4294967296)
-		buffer.writeu32(buf, offset + 4, math.floor(ms / 4294967296))
+		buffer.writef64(buf, offset, d.UnixTimestampMillis)
 	end,
 	decode = function(buf, offset): DateTime
-		local lo = buffer.readu32(buf, offset)
-		local hi = buffer.readu32(buf, offset + 4)
-		return DateTime.fromUnixTimestampMillis(hi * 4294967296 + lo)
+		return DateTime.fromUnixTimestampMillis(buffer.readf64(buf, offset))
 	end,
 })
 
@@ -455,7 +458,10 @@ TypeCodecs.register("NumberSequenceKeypoint", {
 })
 
 TypeCodecs.register("ColorSequence", {
-	stride = 0,
+	stride = 0, -- variable length: size() bytes, and decode returns how many it read
+	size = function(cs: ColorSequence): number
+		return 1 + #cs.Keypoints * 16
+	end,
 	encode = function(buf, offset, cs: ColorSequence)
 		local kps = cs.Keypoints
 		buffer.writeu8(buf, offset, #kps)
@@ -467,19 +473,22 @@ TypeCodecs.register("ColorSequence", {
 			buffer.writef32(buf, o + 12, k.Value.B)
 		end
 	end,
-	decode = function(buf, offset): ColorSequence
+	decode = function(buf, offset): (ColorSequence, number)
 		local count = buffer.readu8(buf, offset)
 		local kps = table.create(count)
 		for i = 1, count do
 			local o = offset + 1 + (i-1) * 16
 			kps[i] = ColorSequenceKeypoint.new(buffer.readf32(buf, o), Color3.new(buffer.readf32(buf, o + 4), buffer.readf32(buf, o + 8), buffer.readf32(buf, o + 12)))
 		end
-		return ColorSequence.new(kps)
+		return ColorSequence.new(kps), 1 + count * 16
 	end,
 })
 
 TypeCodecs.register("NumberSequence", {
-	stride = 0,
+	stride = 0, -- variable length: size() bytes, and decode returns how many it read
+	size = function(ns: NumberSequence): number
+		return 1 + #ns.Keypoints * 12
+	end,
 	encode = function(buf, offset, ns: NumberSequence)
 		local kps = ns.Keypoints
 		buffer.writeu8(buf, offset, #kps)
@@ -490,35 +499,42 @@ TypeCodecs.register("NumberSequence", {
 			buffer.writef32(buf, o + 8, k.Envelope)
 		end
 	end,
-	decode = function(buf, offset): NumberSequence
+	decode = function(buf, offset): (NumberSequence, number)
 		local count = buffer.readu8(buf, offset)
 		local kps = table.create(count)
 		for i = 1, count do
 			local o = offset + 1 + (i-1) * 12
 			kps[i] = NumberSequenceKeypoint.new(buffer.readf32(buf, o), buffer.readf32(buf, o + 4), buffer.readf32(buf, o + 8))
 		end
-		return NumberSequence.new(kps)
+		return NumberSequence.new(kps), 1 + count * 12
 	end,
 })
 
+-- Tangents are only settable on some keys; a refused write leaves the default rather than failing the decode.
+local function setTangents(key, left, right)
+	pcall(function() key.LeftTangent = left end)
+	pcall(function() key.RightTangent = right end)
+end
+
 TypeCodecs.register("FloatCurveKey", {
-	stride = 16,
+	stride = 17,
 	encode = function(buf, offset, k: FloatCurveKey)
 		buffer.writef32(buf, offset,      k.Time)
 		buffer.writef32(buf, offset +  4, k.Value)
-		buffer.writef32(buf, offset +  8, k.LeftTangent)
-		buffer.writef32(buf, offset + 12, k.RightTangent)
+		buffer.writeu8 (buf, offset +  8, k.Interpolation.Value)
+		buffer.writef32(buf, offset +  9, k.LeftTangent or 0)
+		buffer.writef32(buf, offset + 13, k.RightTangent or 0)
 	end,
 	decode = function(buf, offset): FloatCurveKey
-		local key = FloatCurveKey.new(buffer.readf32(buf, offset), buffer.readf32(buf, offset + 4), Enum.KeyInterpolationMode.Cubic)
-		key.LeftTangent  = buffer.readf32(buf, offset + 8)
-		key.RightTangent = buffer.readf32(buf, offset + 12)
+		local key = FloatCurveKey.new(buffer.readf32(buf, offset), buffer.readf32(buf, offset + 4),
+			Enum.KeyInterpolationMode:FromValue(buffer.readu8(buf, offset + 8)))
+		setTangents(key, buffer.readf32(buf, offset + 9), buffer.readf32(buf, offset + 13))
 		return key
 	end,
 })
 
 TypeCodecs.register("RotationCurveKey", {
-	stride = 52,
+	stride = 49,
 	encode = function(buf, offset, k: RotationCurveKey)
 		buffer.writef32(buf, offset, k.Time)
 		buffer.writeu8 (buf, offset + 4, k.Interpolation.Value)
@@ -532,37 +548,42 @@ TypeCodecs.register("RotationCurveKey", {
 		buffer.writef32(buf, offset + 29, r20)
 		buffer.writef32(buf, offset + 33, r21)
 		buffer.writef32(buf, offset + 37, r22)
-		buffer.writeu8(buf, offset + 41, 0)
-		buffer.writeu8(buf, offset + 42, 0)
-		buffer.writeu8(buf, offset + 43, 0)
+		buffer.writef32(buf, offset + 41, k.LeftTangent or 0)
+		buffer.writef32(buf, offset + 45, k.RightTangent or 0)
 	end,
 	decode = function(buf, offset): RotationCurveKey
-		local time = buffer.readf32(buf, offset)
-		local interp = Enum.RotationCurveKeyInterpolation:FromValue(buffer.readu8(buf, offset + 4))
-		local cf = CFrame.fromMatrix(
-			Vector3.zero,
-			Vector3.new(buffer.readf32(buf, offset+5), buffer.readf32(buf, offset+9),  buffer.readf32(buf, offset+13)),
-			Vector3.new(buffer.readf32(buf, offset+17), buffer.readf32(buf, offset+21), buffer.readf32(buf, offset+25)),
-			Vector3.new(buffer.readf32(buf, offset+29), buffer.readf32(buf, offset+33), buffer.readf32(buf, offset+37))
-		)
-		return RotationCurveKey.new(time, cf, interp)
+		-- the components go back in GetComponents order (rows), so the rotation isn't transposed
+		local cf = CFrame.new(0, 0, 0,
+			buffer.readf32(buf, offset +  5), buffer.readf32(buf, offset +  9), buffer.readf32(buf, offset + 13),
+			buffer.readf32(buf, offset + 17), buffer.readf32(buf, offset + 21), buffer.readf32(buf, offset + 25),
+			buffer.readf32(buf, offset + 29), buffer.readf32(buf, offset + 33), buffer.readf32(buf, offset + 37))
+		local key = RotationCurveKey.new(buffer.readf32(buf, offset), cf,
+			Enum.KeyInterpolationMode:FromValue(buffer.readu8(buf, offset + 4)))
+		setTangents(key, buffer.readf32(buf, offset + 41), buffer.readf32(buf, offset + 45))
+		return key
 	end,
 })
 
 TypeCodecs.register("PathWaypoint", {
-	stride = 17,
+	stride = 0, -- variable length: the Label travels too
+	size = function(p: PathWaypoint): number
+		return 15 + #p.Label
+	end,
 	encode = function(buf, offset, p: PathWaypoint)
 		buffer.writef32(buf, offset,      p.Position.X)
 		buffer.writef32(buf, offset +  4, p.Position.Y)
 		buffer.writef32(buf, offset +  8, p.Position.Z)
 		buffer.writeu8 (buf, offset + 12, p.Action.Value)
-		buffer.writeu32(buf, offset + 13, 0)
+		buffer.writeu16(buf, offset + 13, #p.Label)
+		buffer.writestring(buf, offset + 15, p.Label)
 	end,
-	decode = function(buf, offset): PathWaypoint
+	decode = function(buf, offset): (PathWaypoint, number)
+		local len = buffer.readu16(buf, offset + 13)
 		return PathWaypoint.new(
 			Vector3.new(buffer.readf32(buf, offset), buffer.readf32(buf, offset + 4), buffer.readf32(buf, offset + 8)),
-			Enum.PathWaypointAction:FromValue(buffer.readu8(buf, offset + 12))
-		)
+			Enum.PathWaypointAction:FromValue(buffer.readu8(buf, offset + 12)),
+			buffer.readstring(buf, offset + 15, len)
+		), 15 + len
 	end,
 })
 

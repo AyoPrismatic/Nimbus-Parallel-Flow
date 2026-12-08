@@ -61,7 +61,7 @@ function H.test(id: string, name: string, fn: () -> ())
 	table.insert(order, id)
 end
 
-function H.finish()
+function H.finish(path: string?)
 	local counts = {pass = 0, fail = 0, known_failure = 0}
 	for _, id in order do
 		local r = results[id]
@@ -69,7 +69,7 @@ function H.finish()
 		counts[key] += 1
 		if r.status ~= "pass" then print(string.format("%-6s %-14s %s%s", id, r.status, r.name, if r.error then "\n       " .. r.error else "")) end
 	end
-	fs.writeFile("test/tests.json", serde.encode("json", {counts = counts, results = results}, true))
+	fs.writeFile(path or "test/tests.json", serde.encode("json", {counts = counts, results = results}, true))
 	print(string.format("%d passed, %d known failures, %d failed (of %d)", counts.pass, counts.known_failure, counts.fail, #order))
 	if counts.fail > 0 then error("unexpected failures") end
 end

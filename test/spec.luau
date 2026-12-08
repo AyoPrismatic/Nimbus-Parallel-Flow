@@ -16,7 +16,6 @@ H.known("S11", "random arrays hit the same number-array assumption as S09")
 H.known("S18", "no cycle check: a self-referencing table recurses until the stack overflows")
 H.known("R06", "the EnumItem codec decodes to its Value number, not the EnumItem")
 H.known("T03", "Serializer copies the codec registry once at load, so later register() calls are ignored")
-H.known("F08", "OnComplete keeps only the last callback")
 
 -- Serializer: Luau values ------------------------------------------------------------------------------------------
 

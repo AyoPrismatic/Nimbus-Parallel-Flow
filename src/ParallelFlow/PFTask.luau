@@ -61,8 +61,10 @@ function Task:_finish(res, ok)
 	self.completed = true
 	self.result = res
 	self.ok = ok
-	if self._onComplete then
-		task.spawn(self._onComplete, res, ok)
+	local callbacks = self._onComplete
+	if callbacks then
+		self._onComplete = nil
+		for _, fn in callbacks do task.spawn(fn, res, ok) end
 	end
 	wake(self)
 end
@@ -71,8 +73,9 @@ function Task:OnComplete(fn)
 	-- if already settled, fire immediately
 	if self.completed and not self.cancelled then
 		task.spawn(fn, self.result, self.ok)
-	else
-		self._onComplete = fn
+	elseif not self.cancelled then -- a cancelled task never settles, so its callbacks would never run
+		local callbacks = self._onComplete
+		if callbacks then table.insert(callbacks, fn) else self._onComplete = {fn} end
 	end
 	return self
 end

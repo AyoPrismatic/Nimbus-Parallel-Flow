@@ -4,6 +4,7 @@ local fs = require("@lune/fs")
 local roblox = require("@lune/roblox")
 local serde = require("@lune/serde")
 local taskLib = require("@lune/task")
+local luau = require("@lune/luau")
 
 local H = {}
 local SRC = "src/ParallelFlow/"
@@ -15,19 +16,27 @@ local ROBLOX_TYPES = {
 
 H.warnings = {}
 
+local INJECTED = {"script", "require", "task", "warn"}
+for _, name in ROBLOX_TYPES do table.insert(INJECTED, name) end
+local HEADER = "local " .. table.concat(INJECTED, ", ") .. " = "
+for i, name in INJECTED do HEADER ..= (if i > 1 then ", " else "") .. "_G.__PF_CTX." .. name end
+HEADER ..= "; "
+
 -- Loads one module file as a ModuleScript would run: `script.Parent.<Name>` resolves to the given siblings.
 function H.load(file: string, siblings: {[string]: any}?)
 	local source = fs.readFile(SRC .. file)
-	local chunk = assert(loadstring(source, "=" .. file))
-	local env = setmetatable({
+	local ctx = {
 		script = {Parent = siblings or {}},
 		require = function(module) return module end,
 		task = taskLib,
 		warn = function(...) table.insert(H.warnings, table.concat({...}, " ")) end,
-	}, {__index = getfenv()})
-	for _, name in ROBLOX_TYPES do env[name] = roblox[name] end
-	setfenv(chunk, env)
-	return chunk()
+	}
+	for _, name in ROBLOX_TYPES do ctx[name] = roblox[name] end
+	-- Any custom environment (setfenv or luau.load's) turns off builtin fastcalls, which would make benchmarks
+	-- several times slower than Roblox. So the Roblox globals arrive as locals on line 1 and the default
+	-- environment stays in place.
+	_G.__PF_CTX = ctx
+	return luau.load(HEADER .. source, {debugName = file})()
 end
 
 -- A fresh TypeCodecs + Serializer pair, like one VM requiring the library.

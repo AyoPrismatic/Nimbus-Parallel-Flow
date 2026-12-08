@@ -1,0 +1,10 @@
+{
+	"name": "nimbus-parallel-flow",
+	"tree": {
+		"$path": "src/ParallelFlow.luau",
+		"Engine": { "$path": "src/ParallelFlow/Engine" },
+		"PFTask": { "$path": "src/ParallelFlow/PFTask.luau" },
+		"Serializer": { "$path": "src/ParallelFlow/Serializer.luau" },
+		"TypeCodecs": { "$path": "src/ParallelFlow/TypeCodecs.luau" }
+	}
+}

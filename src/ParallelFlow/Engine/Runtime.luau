@@ -16,8 +16,8 @@ local function loadModule(mod, idx)
 	if ok then
 		if #history >= MAX_CACHE then
 			local old = table.remove(history, 1)
-			if old then 
-				cache[old] = nil 
+			if old then
+				cache[old] = nil
 				warmedUp[old] = nil
 			end
 		end
@@ -27,7 +27,7 @@ local function loadModule(mod, idx)
 		warn("worker " .. idx .. " couldn't load module: " .. tostring(fn))
 	end
 	task.desynchronize()
-	
+
 	return cache[mod]
 end
 
@@ -41,6 +41,13 @@ local function promote(val)
 	return val
 end
 
+local function failure(message)
+	return { { index = 0, message = tostring(message) } }
+end
+
+-- Every message gets exactly one reply on the result event, whatever happens, so the pool never has to wait
+-- for a timeout to learn that a job failed. Replies name the Actor, so the pool can ignore a worker it has
+-- replaced.
 function Runtime.start(actor, Lib)
 	local wid = actor:GetAttribute("PF_Index") or 0
 	local ref = actor:WaitForChild("PF_ResultEvent", 5)
@@ -48,47 +55,80 @@ function Runtime.start(actor, Lib)
 		warn("worker " .. actor.Name .. " is missing the result event")
 		return
 	end
-	
+
 	local event = ref.Value
 	local Serializer = Lib -- using the injected serializer
+
+	local function finish(elapsed, payload, ok, errs, raw)
+		task.synchronize()
+		actor:SetAttribute("PF_LastRunMs", elapsed)
+		event:Fire(actor, "result", payload, ok, errs, raw, elapsed)
+	end
+
+	-- Encodes in the parallel phase, so workers copy their output side by side. A custom codec that only works
+	-- in the serial phase gets a second try there.
+	local function encode(v, i, j)
+		local ok, res = pcall(Serializer.encode, v, i, j)
+		if ok then return res end
+		task.synchronize()
+		ok, res = pcall(Serializer.encode, v, i, j)
+		if ok then return res end
+		return nil, res
+	end
 
 	-- standard dispatch
 	actor:BindToMessageParallel("pf_task", function(mod, args)
 		local t0 = os.clock()
 		local fn = loadModule(mod, wid)
-		if not fn then return end
+		if not fn then return finish((os.clock() - t0) * 1000, nil, false, failure("module load failed")) end
 
-		local raw = Serializer.decode(args)
-		
+		local decoded, raw = pcall(Serializer.decode, args)
+		if not decoded then return finish((os.clock() - t0) * 1000, nil, false, failure(raw)) end
+
 		task.synchronize()
 		actor:SetAttribute("PF_Busy", true)
 		task.desynchronize()
-		
+
 		local ok, res = pcall(fn, raw)
+		local payload, err
+		if ok then payload, err = encode(res) else err = res end
 
 		local elapsed = (os.clock() - t0) * 1000
 		task.synchronize()
 		actor:SetAttribute("PF_Busy", false)
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		event:Fire(wid, ok and Serializer.encode(res) or nil, ok)
+		if payload then finish(elapsed, payload, true) else finish(elapsed, nil, false, failure(err)) end
 	end)
 
-	-- explicit warmup (eliminates load/sync cost from first real run)
+	-- explicit warmup (eliminates load/sync cost from first real run); the reply says whether the module loaded
 	actor:BindToMessageParallel("pf_warmup", function(mod)
-		if warmedUp[mod] then return end
-		loadModule(mod, wid)
-		warmedUp[mod] = true
+		local ok = warmedUp[mod] == true or loadModule(mod, wid) ~= nil
+		if ok then warmedUp[mod] = true end
+		task.synchronize()
+		event:Fire(actor, "warm", mod, ok)
 	end)
 
-	-- coalesced submit
-	actor:BindToMessageParallel("pf_batch", function(mods, argsBuf)
-		local t0 = os.clock()
-		local args = Serializer.decode(argsBuf)
-		if not args then return end
+	-- a bare round trip, for measuring transport latency without running anyone's kernel
+	actor:BindToMessageParallel("pf_ping", function()
+		task.synchronize()
+		event:Fire(actor, "pong")
+	end)
 
-		local n = #args
+	-- coalesced submit: `count` jobs; `raw` means `payload` is a table of buffers sent as they are
+	actor:BindToMessageParallel("pf_batch", function(mods, payload, count, raw)
+		local t0 = os.clock()
+		local args = payload
+		if not raw then
+			local decoded, res = pcall(Serializer.decode, payload)
+			if not decoded or type(res) ~= "table" then
+				return finish((os.clock() - t0) * 1000, nil, false, failure(if decoded then "bad batch" else res))
+			end
+			args = res
+		end
+
+		local n = count or #mods
 		local out = table.create(n)
 		local errs = nil
+		local allBuffers = true
 
 		for i = 1, n do
 			local fn = loadModule(mods[i], wid)
@@ -96,34 +136,38 @@ function Runtime.start(actor, Lib)
 				local ok, res = pcall(fn, args[i])
 				if ok then
 					out[i] = res
+					if typeof(res) ~= "buffer" then allBuffers = false end
 				else
+					allBuffers = false
 					errs = errs or {}
 					errs[#errs + 1] = { index = i, message = tostring(res) }
 				end
 			else
+				allBuffers = false
 				errs = errs or {}
 				errs[#errs + 1] = { index = i, message = "module load failed" }
 			end
 		end
 
+		-- buffers go back as they are; anything else is encoded with its count, so nil results keep their place
+		if allBuffers then
+			return finish((os.clock() - t0) * 1000, out, true, nil, true)
+		end
+		local encoded, err = encode(out, 1, n)
 		local elapsed = (os.clock() - t0) * 1000
-		task.synchronize()
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		-- encode out and handle errors
-		event:Fire(wid, Serializer.encode(out, 1, n), errs == nil, errs)
+		if encoded then finish(elapsed, encoded, errs == nil, errs) else finish(elapsed, nil, false, failure(err)) end
 	end)
-
-	task.synchronize()
-	event:Fire(wid) -- handshake
 
 	-- basic parallel map
 	actor:BindToMessageParallel("pf_map", function(mod, buf)
 		local t0 = os.clock()
 		local fn = loadModule(mod, wid)
-		if not fn then return end
+		if not fn then return finish((os.clock() - t0) * 1000, nil, false, failure("module load failed")) end
 
-		local data = Serializer.decode(buf)
-		if not data then return end
+		local decoded, data = pcall(Serializer.decode, buf)
+		if not decoded or type(data) ~= "table" then
+			return finish((os.clock() - t0) * 1000, nil, false, failure(if decoded then "bad chunk" else data))
+		end
 
 		local n = #data
 		local out = table.create(n)
@@ -140,27 +184,23 @@ function Runtime.start(actor, Lib)
 			end
 		end
 
+		local encoded, err = encode(out, 1, n)
 		local elapsed = (os.clock() - t0) * 1000
-		task.synchronize()
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		-- fast encode when clean; hole-safe encode(out,1,n) only when gaps exist
-		local payload = (errs == nil) and Serializer.encode(out) or Serializer.encode(out, 1, n)
-		event:Fire(wid, payload, errs == nil, errs)
+		if encoded then finish(elapsed, encoded, errs == nil, errs) else finish(elapsed, nil, false, failure(err)) end
 	end)
 
 	-- sharedtable map
-	actor:BindToMessageParallel("pf_map_shared", function(mod, start, finish, shared)
+	actor:BindToMessageParallel("pf_map_shared", function(mod, start, finishAt, shared)
 		local t0 = os.clock()
 		local fn = loadModule(mod, wid)
-		if not fn then return end
+		if not fn then return finish((os.clock() - t0) * 1000, nil, false, failure("module load failed")) end
 
-		local n = finish - start + 1
+		local n = finishAt - start + 1
 		local out = table.create(n)
 		local errs = nil
 
 		for i = 1, n do
-			local val = shared[start + i - 1]
-			local ok, res = pcall(fn, promote(val))
+			local ok, res = pcall(function() return fn(promote(shared[start + i - 1])) end)
 			if ok then
 				out[i] = res
 			else
@@ -169,81 +209,78 @@ function Runtime.start(actor, Lib)
 			end
 		end
 
+		local encoded, err = encode(out, 1, n)
 		local elapsed = (os.clock() - t0) * 1000
-		task.synchronize()
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		local payload = (errs == nil) and Serializer.encode(out) or Serializer.encode(out, 1, n)
-		event:Fire(wid, payload, errs == nil, errs)
+		if encoded then finish(elapsed, encoded, errs == nil, errs) else finish(elapsed, nil, false, failure(err)) end
 	end)
 
 	-- binary buffer map
 	actor:BindToMessageParallel("pf_map_buffer", function(mod, buf, stride)
 		local t0 = os.clock()
 		local fn = loadModule(mod, wid)
-		if not fn then return end
+		if not fn then return finish((os.clock() - t0) * 1000, nil, false, failure("module load failed")) end
 
-		local n = buffer.len(buf) / stride
+		local n = buffer.len(buf) // stride
 		local out = table.create(n)
-		local failed = false
+		local err = nil
 
 		for i = 1, n do
 			local ok, res = pcall(fn, buf, (i - 1) * stride)
-			if ok then out[i] = res else failed = true break end
+			if ok then out[i] = res else err = res break end
 		end
 
+		local encoded, encErr
+		if err == nil then encoded, encErr = encode(out, 1, n) end
 		local elapsed = (os.clock() - t0) * 1000
-		task.synchronize()
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		event:Fire(wid, not failed and Serializer.encode(out) or nil, not failed)
+		if encoded then finish(elapsed, encoded, true) else finish(elapsed, nil, false, failure(err or encErr)) end
 	end)
 
-	-- map directly into a target table
-	actor:BindToMessageParallel("pf_map_into", function(mod, start, finish, data, target)
+	-- map directly into a target table; `sliced` means `data` holds only start..finish
+	actor:BindToMessageParallel("pf_map_into", function(mod, start, finishAt, data, target, sliced)
 		local t0 = os.clock()
 		local fn = loadModule(mod, wid)
-		if not fn then return end
+		if not fn then return finish((os.clock() - t0) * 1000, nil, false, failure("module load failed")) end
 
-		local n = finish - start + 1
-		local failed = false
-
-		local input = data
-		if typeof(data) == "SharedTable" then
-			input = table.create(n)
-			for i = 1, n do input[i] = promote(data[start + i - 1]) end
-		end
+		local n = finishAt - start + 1
+		local isShared = typeof(data) == "SharedTable"
+		local err = nil
 
 		for i = 1, n do
-			local val = (typeof(data) == "SharedTable") and input[i] or data[start + i - 1]
-			local ok, res = pcall(fn, val)
-			if ok then target[start + i - 1] = res else failed = true break end
+			local ok, res = pcall(function()
+				local val
+				if isShared then val = promote(data[start + i - 1])
+				elseif sliced then val = data[i]
+				else val = data[start + i - 1] end
+				target[start + i - 1] = fn(val)
+			end)
+			if not ok then err = res break end
 		end
 
-		local elapsed = (os.clock() - t0) * 1000
-		task.synchronize()
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		event:Fire(wid, nil, not failed)
+		finish((os.clock() - t0) * 1000, nil, err == nil, if err then failure(err) else nil)
 	end)
 
 	-- binary in, binary out
 	actor:BindToMessageParallel("pf_map_buffer_out", function(mod, buf, stride, outStride)
 		local t0 = os.clock()
 		local fn = loadModule(mod, wid)
-		if not fn then return end
+		if not fn then return finish((os.clock() - t0) * 1000, nil, false, failure("module load failed")) end
 
-		local n = buffer.len(buf) / stride
+		local n = buffer.len(buf) // stride
 		local res = buffer.create(n * outStride)
-		local ok = true
+		local err = nil
 
 		for i = 1, n do
-			local success = pcall(fn, buf, (i - 1) * stride, res, (i - 1) * outStride)
-			if not success then ok = false break end
+			local success, e = pcall(fn, buf, (i - 1) * stride, res, (i - 1) * outStride)
+			if not success then err = e break end
 		end
 
 		local elapsed = (os.clock() - t0) * 1000
-		task.synchronize()
-		actor:SetAttribute("PF_LastRunMs", elapsed)
-		event:Fire(wid, ok and res or nil, ok)
+		if err == nil then finish(elapsed, res, true, nil, true) else finish(elapsed, nil, false, failure(err)) end
 	end)
+
+	-- handshake, only once every topic above is bound
+	task.synchronize()
+	event:Fire(actor, "ready")
 end
 
 return Runtime

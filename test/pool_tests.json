@@ -1,8 +1,8 @@
 {
   "counts": {
     "fail": 0,
-    "known_failure": 11,
-    "pass": 4
+    "known_failure": 0,
+    "pass": 22
   },
   "results": {
     "P01": {
@@ -14,78 +14,84 @@
       "status": "pass"
     },
     "P03": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:68: got value, nil",
-      "known": "the worker loops over #args, so a nil argument skips the kernel (6.1 R11, 6.2 #06)",
       "name": "a job submitted with nil still runs its kernel",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P04": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:78: got nil",
-      "known": "dispatch decodes with `enc and decode(enc) or nil`, turning false into nil (R15, #07)",
       "name": "dispatch returns false when the kernel returns false",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P05": {
       "name": "map keeps the other results of a chunk when one result is nil",
       "status": "pass"
     },
     "P06": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:106: the pool did not recover its worker",
-      "known": "a timed-out worker is never returned or replaced (R04, #01)",
       "name": "a worker that never replies is replaced, so the pool keeps its size",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P07": {
       "name": "a module that fails to load fails its job at once and leaves the worker usable",
       "status": "pass"
     },
     "P08": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:131: dispatch never returned after its parent was cancelled",
-      "known": "a cancelled reply releases the worker twice and never resumes runJob (R01, #02)",
       "name": "cancelling a dispatch mid-flight releases its worker exactly once",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P09": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:144: future 1 never settled",
-      "known": "destroy cancels only unsent futures; in-flight ones never settle (R02, #03)",
       "name": "destroy settles queued and in-flight futures",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P10": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:152: FilterAsync never settled",
-      "known": "FilterAsync has no pcall, so a strict-mode error leaves its future pending (R06, #04)",
       "name": "FilterAsync settles even when the filter throws",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P11": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:160: 4 jobs on 3 idle workers used 2 batches",
-      "known": "4 jobs on 3 workers are split 2+2, leaving one worker idle (#11)",
       "name": "a frame's jobs are spread over every idle worker",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P12": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:13: createPool did not return",
-      "known": "client pools clone the server Script runner, which never runs on a client (R08, #08)",
       "name": "a client pool with the default config starts its workers",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P13": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:177: a failed load was recorded as warm",
-      "known": "prewarm marks a module warm before any worker has loaded it (R14, #09)",
       "name": "a module that fails to prewarm isn't remembered as warm",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P14": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:187: the kernel ran 3 times for one element",
-      "known": "calibration runs the kernel locally and again on a worker, then the map runs it (R12, R13, #15)",
       "name": "a first adaptive map runs its kernel once per element",
-      "status": "known_failure"
+      "status": "pass"
     },
     "P15": {
-      "error": "C:\\Users\\Sagep\\AppData\\Local\\Temp\\claude\\5e0e8e452a79a83b\\ded51d8c-a058-4914-9b17-f8b441af4f44\\scratchpad\\nimbus-fixes\\test/pool_spec:197: dispatch of a broken module took nil",
-      "known": "pf_task returns without replying when its module fails to load (#01)",
       "name": "dispatch with a module that fails to load returns at once and keeps the worker",
-      "status": "known_failure"
+      "status": "pass"
+    },
+    "P16": {
+      "name": "jobs cancelled before their batch is sent never run",
+      "status": "pass"
+    },
+    "P17": {
+      "name": "submit traffic updates the round-trip statistics",
+      "status": "pass"
+    },
+    "P18": {
+      "name": "mapInto sends each chunk only its own slice of a plain input",
+      "status": "pass"
+    },
+    "P19": {
+      "name": "an argument that can't be encoded fails its job and keeps the worker",
+      "status": "pass"
+    },
+    "P20": {
+      "name": "a batch of buffers travels without the serializer, both ways",
+      "status": "pass"
+    },
+    "P21": {
+      "name": "mapTablesAsync keeps its per-element errors",
+      "status": "pass"
+    },
+    "P22": {
+      "name": "workers whose runner can't start never take jobs, and those jobs fail after the timeout",
+      "status": "pass"
     }
   }
 }

@@ -20,125 +20,199 @@ local Flow = {}
 local Pool = {}
 Pool.__index = Pool
 
--- helper to create actors
-local function spawn(runner: BaseScript, container: Instance, event: BindableEvent, index: number): Actor
+-- onError is the user's code: it must not be able to break the pool's bookkeeping.
+local function reportError(p: any, message: string)
+	local onError = p.config.onError
+	if onError then
+		local ok, err = pcall(onError, message)
+		if not ok then warn("ParallelFlow onError failed: " .. tostring(err)) end
+	end
+end
+
+local function failureList(message: string)
+	return { { index = 0, message = message } }
+end
+
+-- helper to create actors; a worker joins the free list only once its runner says it is ready
+local function spawnActor(p: any, index: number): Actor
 	local actor = Instance.new("Actor")
 	actor.Name = "PF_" .. index
-	runner:Clone().Parent = actor
+	p.runner:Clone().Parent = actor
 	actor:SetAttribute("PF_Index", index)
 
 	local ref = Instance.new("ObjectValue")
 	ref.Name = "PF_ResultEvent"
-	ref.Value = event
+	ref.Value = p.event
 	ref.Parent = actor
 	local library = Instance.new("ObjectValue")
 	library.Name = "PF_Library"
 	library.Value = script
 	library.Parent = actor
 
-	actor.Parent = container
+	p.workers[index] = actor
+	p.index[actor] = index
+	actor.Parent = p.container
 	return actor
 end
 
--- get free worker or yield
-local function getWorker(p): (Actor, number)
-	if p.dead then error("pool is destroyed", 3) end
+-- Hand a free worker to the oldest live waiter, or put it back in the free list.
+local function releaseWorker(p: any, idx: number)
+	if p.dead then return end
+	while p.waitHead <= p.waitTail do
+		local entry = p.waiters[p.waitHead]
+		p.waiters[p.waitHead] = nil
+		p.waitHead += 1
+		if entry and not entry.done then
+			entry.done = true
+			if entry.timer then pcall(task.cancel, entry.timer) end
+			task.spawn(entry.thread, idx)
+			return
+		end
+	end
+	table.insert(p.free, idx)
+end
 
+-- Take a free worker, or wait for one for at most `timeout` seconds. Nil means none came or the pool died.
+local function getWorker(p: any, timeout: number): number?
+	if p.dead then return nil end
 	local free = p.free
 	local idx = free[#free]
 	if idx then
 		free[#free] = nil
-		return p.workers[idx], idx
+		return idx
 	end
 
-	local thread = coroutine.running()
+	local entry = { thread = coroutine.running(), done = false, timer = nil :: thread? }
 	p.waitTail += 1
-	p.waiters[p.waitTail] = thread
+	p.waiters[p.waitTail] = entry
+	entry.timer = task.delay(timeout, function()
+		if entry.done then return end
+		entry.done = true
+		task.spawn(entry.thread, nil)
+	end)
 	return coroutine.yield()
 end
 
--- return worker to pool
-local function putWorker(p, idx: number)
-	if p.dead then return end
+local replaceWorker: (any, number) -> ()
 
-	if p.waitHead <= p.waitTail then
-		local thread = p.waiters[p.waitHead]
-		p.waiters[p.waitHead] = nil
-		p.waitHead += 1
-		task.spawn(thread, p.workers[idx], idx)
-	else
-		table.insert(p.free, idx)
+-- A job owns its worker from the send until it settles. The reply, the timeout and destroy() can each settle
+-- it; only the first one counts.
+local function settleJob(job: any, ok: boolean, payload: any, errs: any, raw: boolean?, replied: boolean?)
+	if job.settled then return end
+	job.settled = true
+	if job.timer then pcall(task.cancel, job.timer) end
+	job.onSettle(ok, payload, errs, raw, replied)
+end
+
+local function startJob(p: any, idx: number, kind: string, count: number, onSettle: any)
+	local job = { idx = idx, kind = kind, count = count, settled = false, sent = os.clock(), onSettle = onSettle, timer = nil :: thread? }
+	p.busy[idx] = job
+	job.timer = task.delay(p.timeout, function()
+		job.timer = nil
+		if job.settled or p.dead then return end
+		if p.busy[idx] == job then p.busy[idx] = nil end
+		p.stats.timedOut += count
+		-- The worker may still be running this job, so it is never reused: a fresh Actor takes its place.
+		replaceWorker(p, idx)
+		settleJob(job, false, nil, failureList("timed out"))
+		reportError(p, "worker " .. idx .. " timed out on " .. kind)
+	end)
+	return job
+end
+
+-- Send `kind` to the job's worker; an Actor that can't take messages any more is replaced at once.
+local function send(p: any, job: any, ...)
+	local actor = p.workers[job.idx]
+	local ok, err = pcall(actor.SendMessage, actor, ...)
+	if not ok then
+		if p.busy[job.idx] == job then p.busy[job.idx] = nil end
+		replaceWorker(p, job.idx)
+		settleJob(job, false, nil, failureList(tostring(err)))
 	end
 end
 
+replaceWorker = function(p: any, idx: number)
+	local old = p.workers[idx]
+	if old then
+		p.index[old] = nil
+		pcall(old.Destroy, old)
+	end
+	p.ready[idx] = nil
+	p.stats.replaced += 1
+	if not p.dead then spawnActor(p, idx) end
+end
+
+-- Waits for `job` to settle (unless it already has); returns its outcome table.
+local function await(job: any, outcome: any)
+	if not outcome.done then
+		outcome.thread = coroutine.running()
+		coroutine.yield()
+	end
+	return outcome
+end
+
+local function newOutcome()
+	local outcome = { done = false, thread = nil :: thread? }
+	outcome.settle = function(ok, payload, errs, raw, replied)
+		outcome.ok, outcome.payload, outcome.errs, outcome.raw, outcome.replied = ok, payload, errs, raw, replied
+		outcome.done = true
+		local thread = outcome.thread
+		if thread and coroutine.status(thread) == "suspended" then task.spawn(thread) end
+	end
+	return outcome
+end
+
+local function recordRoundTrip(stats: any, job: any)
+	local rt = (os.clock() - job.sent) * 1000
+	if stats.samples == 0 then
+		stats.avgRoundTripMs = rt
+	else
+		stats.avgRoundTripMs += 0.15 * (rt - stats.avgRoundTripMs)
+	end
+	stats.samples += 1
+end
+
 -- internal worker job runner
-local function runJob(p, kind: string, mod: ModuleScript, parentTask: any?, ...): (boolean, any)
-	local worker, idx = getWorker(p)
-	local thread = coroutine.running()
-	local decoded, ok, timeout, errors
+local function runJob(p: any, kind: string, mod: ModuleScript, parentTask: any?, ...): (boolean, any, any)
+	if parentTask and parentTask:IsCancelled() then return false, nil end
+	local idx = getWorker(p, p.timeout)
+	if not idx then return false, nil end
+	if p.dead or (parentTask and parentTask:IsCancelled()) then
+		releaseWorker(p, idx)
+		return false, nil
+	end
 
 	-- telemetry: feeds getStats and stats model
 	local stats = p.stats
 	stats.dispatched += 1
 	stats.perWorker[idx] += 1
-	local sentClock = os.clock()
 
-	p.handlers[idx] = function(enc: buffer?, success: boolean, errs: any)
-		p.handlers[idx] = nil
+	local outcome = newOutcome()
+	local job = startJob(p, idx, kind, 1, outcome.settle)
+	send(p, job, kind, mod, ...)
+	await(job, outcome)
 
-		-- pool-side round-trip latency (EWMA)
-		local rt = (os.clock() - sentClock) * 1000
-		if stats.samples == 0 then
-			stats.avgRoundTripMs = rt
+	if outcome.replied then recordRoundTrip(stats, job) end
+	local ok, errs = outcome.ok, outcome.errs
+	if ok then stats.completed += 1 else stats.failed += 1 end
+
+	-- a cancelled caller gets nothing, but always gets to return
+	if parentTask and parentTask:IsCancelled() then return false, nil end
+
+	local decoded = nil
+	if outcome.payload ~= nil then
+		if outcome.raw then
+			decoded = outcome.payload
 		else
-			stats.avgRoundTripMs += 0.15 * (rt - stats.avgRoundTripMs)
-		end
-		stats.samples += 1
-
-		ok = success
-		errors = errs
-		if success then stats.completed += 1 else stats.failed += 1 end
-		-- pf_map_buffer_out returns a RAW result buffer (zero-serialization path);
-		-- every other kind returns a Serializer-encoded payload.
-		if kind == "pf_map_buffer_out" then
-			decoded = enc
-		else
-			decoded = enc and Serializer.decode(enc) or nil
-		end
-
-		-- ignore result if cancelled mid-flight
-		if parentTask and parentTask:IsCancelled() then
-			putWorker(p, idx)
-			return
-		end
-
-		task.spawn(thread)
-	end
-
-	worker:SendMessage(kind, mod, ...)
-
-	local timer = task.delay(p.timeout, function()
-		if p.handlers[idx] then
-			p.handlers[idx] = nil
-			timeout = true
-			stats.timedOut += 1
-			if p.config.onError then
-				p.config.onError("worker " .. idx .. " timed out on " .. kind)
+			local decodedOk, value = pcall(Serializer.decode, outcome.payload)
+			if decodedOk then
+				decoded = value
+			else
+				ok, errs = false, failureList(tostring(value))
 			end
-			task.spawn(thread)
 		end
-	end)
-
-	coroutine.yield()
-	if timeout then return false, nil end
-	pcall(task.cancel, timer)
-
-	-- Final cancellation check after resume
-	if parentTask and parentTask:IsCancelled() then
-		return false, nil
 	end
-
-	return ok, decoded, errors
+	return ok, decoded, errs
 end
 
 function Flow.createPool(config)
@@ -150,71 +224,111 @@ function Flow.createPool(config)
 	local RunService = game:GetService("RunService")
 	local isClient = RunService:IsClient()
 	local maxThreadsForPlatform = isClient and 3 or 64
-
 	local size = math.clamp(cfg.size or (isClient and 3 or 4), 1, maxThreadsForPlatform)
-	local event = Instance.new("BindableEvent")
-	local container = cfg.container or script.Engine
-	local runner = cfg.runner or script.Engine.Runner
 
-	local p = setmetatable({}, Pool)
+	-- Defaults that can run: a LocalScript runner under PlayerScripts on a client, a Script runner under
+	-- ServerScriptService on a server. Legacy Scripts don't run in ReplicatedStorage, where packages live.
+	local runner = cfg.runner or (if isClient then script.Engine.ClientRunner else script.Engine.Runner)
+	local container = cfg.container
+	local ownedContainer = nil
+	if not container then
+		if isClient then
+			local player = game:GetService("Players").LocalPlayer
+			container = player and (player:FindFirstChild("PlayerScripts") or player:WaitForChild("PlayerScripts", 5))
+		else
+			ownedContainer = Instance.new("Folder")
+			ownedContainer.Name = "ParallelFlowWorkers"
+			ownedContainer.Parent = game:GetService("ServerScriptService")
+			container = ownedContainer
+		end
+		container = container or script.Engine
+	end
+
+	local event = Instance.new("BindableEvent")
+	local p = setmetatable({}, Pool) :: any
 	p.workers = table.create(size)
 	p.free = table.create(size)
-	p.handlers = {}
+	p.busy = {} -- worker index -> the job it is running
+	p.index = {} -- Actor -> worker index; replaced Actors drop out, so their late replies are ignored
+	p.ready = {}
+	p.readyCount = 0
 	p.waiters = {}
 	p.waitHead = 1
 	p.waitTail = 0
 	p.size = size
 	p.timeout = cfg.timeout or 10
 	p.event = event
+	p.runner = runner
+	p.container = container
+	p.ownedContainer = ownedContainer
 	p.dead = false
 	p.config = cfg
 	p.warmed = {} -- track warmed modules
+	p.warmups = {} -- module -> prewarm in progress
 	p.stats = {
 		dispatched = 0,
 		completed = 0,
 		failed = 0,
 		timedOut = 0,
+		replaced = 0,
 		samples = 0,
 		avgRoundTripMs = 0,
 		latencyFloorMs = 0, -- measured pure round-trip floor
 		perWorker = table.create(size, 0),
+		lastRunMs = table.create(size, 0),
 	}
 	p.cost = {} -- per-module learned cost
 	p.pending = {} -- submit() requests for current frame
 	p.flushScheduled = false
 
-	local ready = 0
-	local readyEvent = Instance.new("BindableEvent")
-	event.Event:Connect(function(id, enc, ok, errs)
-		if not enc and ok == nil then
-			ready += 1
-			if ready >= size then readyEvent:Fire() end
-			return
-		end
-
+	event.Event:Connect(function(actor, kind, a, b, c, d, e)
 		if p.dead then return end
-		local h = p.handlers[id]
-		if h then
-			p.handlers[id] = nil
-			h(enc, ok, errs)
+		local idx = p.index[actor]
+		if not idx then return end
+
+		if kind == "result" then
+			local job = p.busy[idx]
+			if not job then return end
+			p.busy[idx] = nil
+			if type(e) == "number" then p.stats.lastRunMs[idx] = e end
+			releaseWorker(p, idx)
+			settleJob(job, b == true, a, c, d, true)
+		elseif kind == "pong" then
+			local job = p.busy[idx]
+			if not job or job.kind ~= "pf_ping" then return end
+			p.busy[idx] = nil
+			releaseWorker(p, idx)
+			settleJob(job, true, nil, nil, nil, true)
+		elseif kind == "warm" then
+			local warmup = p.warmups[a]
+			if warmup then warmup.ack(b == true) end
+		elseif kind == "ready" then
+			if p.ready[idx] then return end
+			p.ready[idx] = true
+			p.readyCount += 1
+			releaseWorker(p, idx)
+			if p.onAllReady and p.readyCount >= size then p.onAllReady() end
 		end
-		putWorker(p, id)
 	end)
 
-	for i = 1, size do
-		p.workers[i] = spawn(runner, container, event, i)
-		table.insert(p.free, i)
-	end
+	for i = 1, size do spawnActor(p, i) end
 
-	-- Wait until every worker has bound its handlers and sent its handshake.
-	-- Without this, the first dispatch could race an unready worker and come
-	-- back as a silent nil. A 5s fallback guards against a worker that dies.
-	if ready < size then
-		local guard = task.delay(5, function() readyEvent:Fire() end)
-		readyEvent.Event:Wait()
+	-- Wait until every worker has bound its handlers and sent its handshake. A worker that never does stays
+	-- out of the free list instead of swallowing jobs; it joins whenever its handshake arrives.
+	if p.readyCount < size then
+		local thread = coroutine.running()
+		local done = false
+		local function wake()
+			if done then return end
+			done = true
+			task.spawn(thread)
+		end
+		p.onAllReady = wake
+		local guard = task.delay(5, wake)
+		coroutine.yield()
 		pcall(task.cancel, guard)
+		p.onAllReady = nil
 	end
-	readyEvent:Destroy()
 
 	return p
 end
@@ -225,9 +339,14 @@ function Pool:dispatch(mod: ModuleScript, data: any, parentTask: any?): any?
 	end
 
 	if not self.warmed[mod] then self:prewarm(mod) end
-	local ok, res = runJob(self, "pf_task", mod, parentTask, Serializer.encode(data))
+	local encoded, args = pcall(Serializer.encode, data)
+	if not encoded then
+		reportError(self, "dispatch failed: " .. tostring(args))
+		return nil
+	end
+	local ok, res = runJob(self, "pf_task", mod, parentTask, args)
 	if not ok then
-		if self.config.onError then self.config.onError("dispatch failed") end
+		reportError(self, "dispatch failed")
 		return nil
 	end
 	return res
@@ -235,68 +354,94 @@ end
 
 -- submit() + transparent coalescing
 
+local function failFuture(stats: any, future: any, message: string)
+	if future:IsCancelled() or future:IsCompleted() then return end
+	stats.failed += 1
+	future.errors = { { index = 0, message = message } }
+	future:_finish(nil, false)
+end
+
 -- Run one batch of buffered jobs (start..finish of `batch`) in a single
 -- round-trip and resolve each job's future with its result.
 function Pool:_runBatch(batch: {any}, start: number, finish: number)
-	local worker, idx = getWorker(self)
-	local count = finish - start + 1
+	local stats = self.stats
 
+	-- Jobs cancelled before they are sent are dropped, not run.
+	local jobs = table.create(finish - start + 1)
+	for i = start, finish do
+		local entry = batch[i]
+		if not entry.future:IsCancelled() then jobs[#jobs + 1] = entry end
+	end
+	local count = #jobs
+	if count == 0 then return end
+
+	-- Buffers travel as they are (the engine copies each once); anything else is encoded, before a worker
+	-- is taken, so a codec error can't strand one.
 	local mods = table.create(count)
 	local args = table.create(count)
-	for i = start, finish do
-		local j = i - start + 1
-		mods[j] = batch[i].mod
-		args[j] = batch[i].arg
+	local raw = true
+	for j, entry in jobs do
+		mods[j] = entry.mod
+		args[j] = entry.arg
+		if typeof(entry.arg) ~= "buffer" then raw = false end
+	end
+	local payload: any = args
+	if not raw then
+		local encoded, value = pcall(Serializer.encode, args, 1, count)
+		if not encoded then
+			for _, entry in jobs do failFuture(stats, entry.future, tostring(value)) end
+			reportError(self, "submit failed: " .. tostring(value))
+			return
+		end
+		payload = value
 	end
 
-	local stats = self.stats
+	local idx = getWorker(self, self.timeout)
+	if not idx then
+		local reason = if self.dead then "pool is destroyed" else "no worker became free in time"
+		for _, entry in jobs do failFuture(stats, entry.future, reason) end
+		return
+	end
+
 	stats.dispatched += count
 	stats.perWorker[idx] += count
 
-	local thread = coroutine.running()
-	local results, batchErrs, timedOut
-	self.handlers[idx] = function(enc: buffer?, _success: boolean, errs: any)
-		self.handlers[idx] = nil
-		results = enc and Serializer.decode(enc) or nil
-		batchErrs = errs
-		task.spawn(thread)
-	end
+	local outcome = newOutcome()
+	local job = startJob(self, idx, "pf_batch", count, outcome.settle)
+	send(self, job, "pf_batch", mods, payload, count, raw)
+	await(job, outcome)
+	if outcome.replied then recordRoundTrip(stats, job) end
 
-	-- encode(args, 1, count): per-element tagging, safe for heterogeneous args
-	worker:SendMessage("pf_batch", mods, Serializer.encode(args, 1, count))
-
-	local timer = task.delay(self.timeout, function()
-		if self.handlers[idx] then
-			self.handlers[idx] = nil
-			timedOut = true
-			stats.timedOut += count
-			task.spawn(thread)
+	local results = nil
+	local failure = "worker failed"
+	if outcome.payload ~= nil then
+		if outcome.raw then
+			results = outcome.payload
+		else
+			local decoded, value = pcall(Serializer.decode, outcome.payload)
+			if decoded then results = value else failure = tostring(value) end
 		end
-	end)
-	coroutine.yield()
-	pcall(task.cancel, timer)
+	elseif outcome.errs and outcome.errs[1] then
+		failure = outcome.errs[1].message
+	end
 
 	-- per-job failures keyed by local index so each future resolves independently
-	local errSet
-	if batchErrs then
+	local errSet = nil
+	if outcome.errs then
 		errSet = {}
-		for _, e in batchErrs do errSet[e.index] = e.message end
+		for _, e in outcome.errs do errSet[e.index] = e.message end
 	end
 
-	for i = start, finish do
-		local future = batch[i].future
+	for j, entry in jobs do
+		local future = entry.future
 		if not future:IsCancelled() then
-			local localIdx = i - start + 1
-			if timedOut or not results then
-				stats.failed += 1
-				future:_finish(nil, false)
-			elseif errSet and errSet[localIdx] then
-				stats.failed += 1
-				future.errors = { { index = 0, message = errSet[localIdx] } }
-				future:_finish(nil, false)
+			if not results then
+				failFuture(stats, future, failure)
+			elseif errSet and errSet[j] then
+				failFuture(stats, future, errSet[j])
 			else
 				stats.completed += 1
-				future:_finish(results[localIdx], true)
+				future:_finish(results[j], true)
 			end
 		end
 	end
@@ -313,14 +458,22 @@ function Pool:_flush()
 	local n = #batch
 	if n == 0 then return end
 
-	local workersCount = #self.workers
-	local perWorker = math.ceil(n / workersCount)
-
-	for start = 1, n, perWorker do
-		local finish = math.min(start + perWorker - 1, n)
+	-- One contiguous range per worker (at most), with sizes that differ by at most one, so no worker idles
+	-- while another runs two jobs more.
+	local k = math.min(n, math.max(1, #self.workers))
+	local base, extra = n // k, n % k
+	local first = 1
+	for b = 1, k do
+		local last = first + base - 1 + (if b <= extra then 1 else 0)
+		local from, to = first, last
 		task.spawn(function()
-			self:_runBatch(batch, start, finish)
+			local ok, err = pcall(self._runBatch, self, batch, from, to)
+			if not ok then
+				for i = from, to do failFuture(self.stats, batch[i].future, tostring(err)) end
+				reportError(self, "submit failed: " .. tostring(err))
+			end
 		end)
+		first = last + 1
 	end
 end
 
@@ -350,60 +503,56 @@ function Pool:awaitAll(futures: {any}): {any}
 	return results
 end
 
--- learn per-element cost via sample
-function Pool:_perElemCost(mod: ModuleScript, data: {any}, n: number): number
+-- Learn the per-element cost by running the first few elements here. Their results are returned, so the
+-- caller doesn't run those elements again.
+function Pool:_perElemCost(mod: ModuleScript, data: {any}, n: number): (number, any)
 	local rec = self.cost[mod]
-	if rec then return rec.w end
+	if rec then return rec.w, nil end
 
 	local fn = require(mod)
 	local k = math.min(n, self.config.calibrationSamples or 16)
-	if k < 1 then return 0 end
+	if k < 1 then return 0, nil end
 
+	local sample = { count = k, results = table.create(k), errors = nil :: any }
 	local t0 = os.clock()
-	for i = 1, k do pcall(fn, data[i]) end -- pcall: a faulty sample element must not crash calibration
+	for i = 1, k do
+		local ok, r = pcall(fn, data[i]) -- pcall: a faulty sample element must not crash calibration
+		if ok then
+			sample.results[i] = r
+		else
+			sample.errors = sample.errors or {}
+			table.insert(sample.errors, { index = i, message = tostring(r) })
+		end
+	end
 	local w = ((os.clock() - t0) * 1000) / k -- ms per element
 
 	self.cost[mod] = { w = w, n = k }
-	return w
+	return w, sample
 end
 
--- measure pure round-trip floor L
-function Pool:_calibrateLatency(mod: ModuleScript, data: {any})
+-- measure the pure round-trip floor L with a ping that runs no kernel
+function Pool:_calibrateLatency()
 	if self.dead then return end
-	local k = math.min(#data, self.config.calibrationSamples or 16)
-	if k < 1 then return end
+	local idx = getWorker(self, self.timeout)
+	if not idx then return end
+	if self.dead then return end
 
-	local worker, idx = getWorker(self)
-	local thread = coroutine.running()
-	local sent = os.clock()
-	local rt = 0
-	self.handlers[idx] = function()
-		self.handlers[idx] = nil
-		rt = (os.clock() - sent) * 1000
-		task.spawn(thread)
-	end
-	worker:SendMessage("pf_map", mod, Serializer.encode(data, 1, k))
+	local outcome = newOutcome()
+	local job = startJob(self, idx, "pf_ping", 1, outcome.settle)
+	send(self, job, "pf_ping")
+	await(job, outcome)
 
-	local timer = task.delay(self.timeout, function()
-		if self.handlers[idx] then
-			self.handlers[idx] = nil
-			rt = self.config.seedRoundTripMs or 7
-			task.spawn(thread)
-		end
-	end)
-	coroutine.yield()
-	pcall(task.cancel, timer)
-
+	local rt = if outcome.replied then (os.clock() - job.sent) * 1000 else (self.config.seedRoundTripMs or 7)
 	self.stats.latencyFloorMs = math.max(rt, 0.1)
 end
 
--- decide sequential vs parallel via cost
-function Pool:_shouldRunSequential(mod: ModuleScript, data: {any}, n: number): boolean
-	local w = self:_perElemCost(mod, data, n)
+-- decide sequential vs parallel via cost; also returns the calibration sample, if one was taken
+function Pool:_shouldRunSequential(mod: ModuleScript, data: {any}, n: number): (boolean, any)
+	local w, sample = self:_perElemCost(mod, data, n)
 	local P = #self.workers
 
 	if self.stats.latencyFloorMs <= 0 then
-		self:_calibrateLatency(mod, data)
+		self:_calibrateLatency()
 	end
 	local L = self.stats.latencyFloorMs
 	if L <= 0 then L = self.config.seedRoundTripMs or 7 end
@@ -412,20 +561,63 @@ function Pool:_shouldRunSequential(mod: ModuleScript, data: {any}, n: number): b
 	-- hides under the round-trip floor, so the two overlap rather than add.
 	local tSeq = n * w
 	local tPar = math.max(L, (n * w) / P)
-	return tSeq <= tPar
+	return tSeq <= tPar, sample
 end
 
 -- surface task errors
 function Pool:_reportErrors(label: string, errors: any)
 	if not errors then return end
-	if self.config.onError then
-		self.config.onError(string.format("%s: %d element(s) failed; first @ index %d: %s",
-			label, #errors, errors[1].index, errors[1].message))
-	end
+	reportError(self, string.format("%s: %d element(s) failed; first @ index %d: %s",
+		label, #errors, errors[1].index, errors[1].message))
 	if self.config.errorMode == "strict" then
 		local f = errors[1]
 		error(string.format("%s: element %d failed: %s", label, f.index, f.message), 3)
 	end
+end
+
+-- Runs `chunk(start, finish)` for each range on its own thread and waits for all of them. A chunk that
+-- throws still counts as finished, so the caller always returns.
+local function runChunks(self: any, first: number, n: number, chunkSize: number, parentTask: any?, chunk: (number, number) -> ())
+	local pending = 0
+	local thread = coroutine.running()
+	local loopFinished = false
+	local frameStart = os.clock()
+	local budget = self.config.maxFrameMs / 1000
+
+	for start = first, n, chunkSize do
+		if parentTask and parentTask:IsCancelled() then break end
+		local finish = math.min(start + chunkSize - 1, n)
+
+		if os.clock() - frameStart > budget then
+			task.wait()
+			frameStart = os.clock()
+		end
+
+		pending += 1
+		task.spawn(function()
+			local ok, err = pcall(chunk, start, finish)
+			if not ok then reportError(self, "chunk " .. start .. ".." .. finish .. " failed: " .. tostring(err)) end
+			pending -= 1
+			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then
+				task.spawn(thread)
+			end
+		end)
+	end
+
+	loopFinished = true
+	if pending > 0 then coroutine.yield() end
+end
+
+-- worker errors carry chunk-local indexes; index 0 means the whole chunk failed
+local function mergeErrors(into: any, errs: any, start: number)
+	if not errs then return into end
+	for _, e in errs do
+		if e.index > 0 then
+			into = into or {}
+			into[#into + 1] = { index = start + e.index - 1, message = e.message }
+		end
+	end
+	return into
 end
 
 function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
@@ -438,63 +630,72 @@ function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 
 	if not self.warmed[mod] then self:prewarm(mod) end
 
+	local results = table.create(n)
+	local mapErrors = nil
+	local first = 1
+
 	-- decide sequential vs parallel: cost model (adaptive) or static threshold
-	local runSequential
+	local runSequential, sample
 	if self.config.adaptive then
-		runSequential = self:_shouldRunSequential(mod, data, n)
+		runSequential, sample = self:_shouldRunSequential(mod, data, n)
 	else
 		runSequential = n < (self.config.smallDatasetThreshold or 50)
 	end
+	-- elements the calibration already ran keep their results
+	if sample then
+		table.move(sample.results, 1, sample.count, 1, results)
+		mapErrors = mergeErrors(mapErrors, sample.errors, 1)
+		first = sample.count + 1
+	end
+
 	if runSequential then
 		local fn = require(mod)
-		local res = table.create(n)
-		local seqErrors = nil
-		for i = 1, n do
+		for i = first, n do
 			local ok, r = pcall(fn, data[i])
 			if ok then
-				res[i] = r
+				results[i] = r
 			else
-				seqErrors = seqErrors or {}
-				seqErrors[#seqErrors + 1] = { index = i, message = tostring(r) }
+				mapErrors = mapErrors or {}
+				mapErrors[#mapErrors + 1] = { index = i, message = tostring(r) }
 			end
 		end
-		self:_reportErrors("map", seqErrors)
-		return res, seqErrors
+		self:_reportErrors("map", mapErrors)
+		return results, mapErrors
+	end
+
+	local remaining = n - first + 1
+	if remaining <= 0 then
+		self:_reportErrors("map", mapErrors)
+		return results, mapErrors
 	end
 
 	local workersCount = #self.workers
 	local targetChunks = workersCount * (self.config.loadBalanceFactor or 1)
-	local chunkSize = math.ceil(n / targetChunks)
+	local chunkSize = math.ceil(remaining / targetChunks)
 
 	-- binary pipeline preference
-	local sample = data[1]
-	local elemSize = Serializer.estimateSize(sample)
-	if n > (self.config.smallDatasetThreshold or 50) and elemSize > 100 then
+	local sample1 = data[first]
+	local elemSize = Serializer.estimateSize(sample1)
+	if remaining > (self.config.smallDatasetThreshold or 50) and elemSize > 100 then
 		local targetBytes = 1024 * 1024 -- 1MB target
 		if elemSize > 1000 then targetBytes = 512 * 1024 end -- 512KB for heavy data
 
 		local adaptiveSize = math.floor(targetBytes / elemSize)
 		-- cap so we keep at least targetChunks pieces (load balancing) on massive payloads
-		chunkSize = math.clamp(adaptiveSize, 1, math.max(1, math.floor(n / targetChunks)))
+		chunkSize = math.clamp(adaptiveSize, 1, math.max(1, math.floor(remaining / targetChunks)))
 	end
 
 	if self.config.maxChunkSize and chunkSize > self.config.maxChunkSize then
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local pending = 0
-	local results = table.create(n)
-	local thread = coroutine.running()
-	local _failed = false
-	local loopFinished = false
-	local mapErrors = nil
-
-	-- check for sharedtable use
+	-- check for sharedtable use: nested data has its own threshold
 	local shared
 	local okShared, ST = pcall(function() return SharedTable end)
-
-	if okShared and ST and n >= (self.config.sharedTableThreshold or 1000) then
-		local threshold = type(data[1]) == "table" and (self.config.nestedDataThreshold or 5000) or (self.config.sharedTableThreshold or 1000)
+	if okShared and ST then
+		local threshold = if type(data[1]) == "table"
+			then (self.config.nestedDataThreshold or 10000)
+			else (self.config.sharedTableThreshold or 1000)
 		if n >= threshold then
 			pcall(function()
 				shared = ST.new(data)
@@ -502,55 +703,25 @@ function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 		end
 	end
 
-	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
-
-	for start = 1, n, chunkSize do
-		if parentTask and parentTask:IsCancelled() then break end
-
-		local finish = math.min(start + chunkSize - 1, n)
-
-		if os.clock() - frameStart > budget then
-			task.wait()
-			frameStart = os.clock()
+	local failed = false
+	runChunks(self, first, n, chunkSize, parentTask, function(start, finish)
+		local ok, res, errs
+		if shared then
+			ok, res, errs = runJob(self, "pf_map_shared", mod, parentTask, start, finish, shared)
+		else
+			ok, res, errs = runJob(self, "pf_map", mod, parentTask, Serializer.encode(data, start, finish))
 		end
 
-		pending += 1
-		task.spawn(function()
-			local ok, res, errs
-			if shared then
-				ok, res, errs = runJob(self, "pf_map_shared", mod, parentTask, start, finish, shared)
-			else
-				ok, res, errs = runJob(self, "pf_map", mod, parentTask, Serializer.encode(data, start, finish))
-			end
+		if res then
+			-- recover partial results even if some elements errored
+			table.move(res, 1, finish - start + 1, start, results)
+		elseif not ok then
+			failed = true -- total chunk failure (timeout / worker crash)
+		end
+		mapErrors = mergeErrors(mapErrors, errs, start)
+	end)
 
-			if res then
-				-- recover partial results even if some elements errored
-				table.move(res, 1, finish - start + 1, start, results)
-			elseif not ok then
-				_failed = true -- total chunk failure (timeout / worker crash)
-			end
-
-			if errs then
-				mapErrors = mapErrors or {}
-				for _, e in errs do
-					mapErrors[#mapErrors + 1] = { index = start + e.index - 1, message = e.message }
-				end
-			end
-
-			pending -= 1
-			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then 
-				task.spawn(thread) 
-			end
-		end)
-	end
-
-	loopFinished = true
-	if pending > 0 then coroutine.yield() end
-
-	if _failed and self.config.onError then
-		self.config.onError("map: one or more chunks failed (timeout or worker crash)")
-	end
+	if failed then reportError(self, "map: one or more chunks failed (timeout or worker crash)") end
 	self:_reportErrors("map", mapErrors)
 	return results, mapErrors
 end
@@ -593,13 +764,24 @@ function Pool:filter(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 	return out
 end
 
-function Pool:FilterAsync(data: {any}, mod: ModuleScript): any
-	local t = PFTask.new()
+-- Runs `work` for an async wrapper; an error rejects the future instead of leaving it pending.
+local function settleAsync(t: any, work: () -> (any, any))
 	task.spawn(function()
-		local res = self:filter(data, mod, t)
-		t:_finish(res, true)
+		local pok, res, errs = pcall(work)
+		if pok then
+			t.errors = errs
+			t:_finish(res, true)
+		else
+			t.errors = { { index = 0, message = tostring(res) } }
+			t:_finish(nil, false)
+		end
 	end)
 	return t
+end
+
+function Pool:FilterAsync(data: {any}, mod: ModuleScript): any
+	local t = PFTask.new()
+	return settleAsync(t, function() return self:filter(data, mod, t) end)
 end
 
 function Pool:Pipeline(data: any, steps: {ModuleScript}, parentTask: any?): any
@@ -613,11 +795,7 @@ end
 
 function Pool:PipelineAsync(data: any, steps: {ModuleScript}): any
 	local t = PFTask.new()
-	task.spawn(function()
-		local res = self:Pipeline(data, steps, t)
-		t:_finish(res, true)
-	end)
-	return t
+	return settleAsync(t, function() return self:Pipeline(data, steps, t) end)
 end
 
 function Pool:mapTables(data: {any}, mod: ModuleScript, parentTask: any?): {any}
@@ -636,48 +814,17 @@ function Pool:mapTables(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local pending = 0
 	local results = table.create(n)
-	local thread = coroutine.running()
-	local _failed = false
-	local loopFinished = false
 	local mapErrors = nil
-
-	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
-
-	for start = 1, n, chunkSize do
-		if parentTask and parentTask:IsCancelled() then break end
-		local finish = math.min(start + chunkSize - 1, n)
-
-		if os.clock() - frameStart > budget then
-			task.wait()
-			frameStart = os.clock()
+	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
+		local ok, res, errs = runJob(self, "pf_map", mod, parentTask, Serializer.encode(data, start, finish))
+		if res then
+			table.move(res, 1, finish - start + 1, start, results)
+		elseif not ok then
+			reportError(self, "mapTables: chunk " .. start .. ".." .. finish .. " failed")
 		end
-
-		pending += 1
-		task.spawn(function()
-			local ok, res, errs = runJob(self, "pf_map", mod, parentTask, Serializer.encode(data, start, finish))
-			if res then
-				table.move(res, 1, finish - start + 1, start, results)
-			elseif not ok then
-				_failed = true
-			end
-			if errs then
-				mapErrors = mapErrors or {}
-				for _, e in errs do
-					mapErrors[#mapErrors + 1] = { index = start + e.index - 1, message = e.message }
-				end
-			end
-			pending -= 1
-			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then
-				task.spawn(thread)
-			end
-		end)
-	end
-
-	loopFinished = true
-	if pending > 0 then coroutine.yield() end
+		mapErrors = mergeErrors(mapErrors, errs, start)
+	end)
 
 	self:_reportErrors("mapTables", mapErrors)
 	return results, mapErrors
@@ -685,11 +832,7 @@ end
 
 function Pool:mapTablesAsync(data: {any}, mod: ModuleScript): any
 	local t = PFTask.new()
-	task.spawn(function()
-		local res = self:mapTables(data, mod, t)
-		t:_finish(res, true)
-	end)
-	return t
+	return settleAsync(t, function() return self:mapTables(data, mod, t) end)
 end
 
 function Pool:mapVector3(data: {Vector3}, mod: ModuleScript, parentTask: any?): {any}
@@ -707,50 +850,22 @@ function Pool:mapVector3(data: {Vector3}, mod: ModuleScript, parentTask: any?): 
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local pending = 0
 	local results = table.create(n)
-	local thread = coroutine.running()
-	local _failed = false
-	local loopFinished = false
-
-	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
-
-	for start = 1, n, chunkSize do
-		if parentTask and parentTask:IsCancelled() then break end
-		local finish = math.min(start + chunkSize - 1, n)
-
-		if os.clock() - frameStart > budget then
-			task.wait()
-			frameStart = os.clock()
+	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
+		local chunk = buffer.create((finish - start + 1) * 12)
+		for i = start, finish do
+			local v = data[i]
+			local off = (i - start) * 12
+			buffer.writef32(chunk, off,     v.X)
+			buffer.writef32(chunk, off + 4, v.Y)
+			buffer.writef32(chunk, off + 8, v.Z)
 		end
 
-		pending += 1
-		task.spawn(function()
-			local chunk = buffer.create((finish - start + 1) * 12)
-			for i = start, finish do
-				local v = data[i]
-				local off = (i - start) * 12
-				buffer.writef32(chunk, off,     v.X)
-				buffer.writef32(chunk, off + 4, v.Y)
-				buffer.writef32(chunk, off + 8, v.Z)
-			end
-
-			local ok, res = runJob(self, "pf_map_buffer", mod, parentTask, chunk, 12)
-			if ok and res then
-				table.move(res, 1, finish - start + 1, start, results)
-			else
-				_failed = true
-			end
-			pending -= 1
-			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then 
-				task.spawn(thread) 
-			end
-		end)
-	end
-
-	loopFinished = true
-	if pending > 0 then coroutine.yield() end
+		local ok, res = runJob(self, "pf_map_buffer", mod, parentTask, chunk, 12)
+		if ok and res then
+			table.move(res, 1, finish - start + 1, start, results)
+		end
+	end)
 	return results
 end
 
@@ -770,41 +885,19 @@ function Pool:mapInto(data: {any}, target: any, mod: ModuleScript, parentTask: a
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local pending = 0
-	local thread = coroutine.running()
-	local _failed = false
-	local loopFinished = false
-
-	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
-
-	for start = 1, n, chunkSize do
-		if parentTask and parentTask:IsCancelled() then break end
-		local finish = math.min(start + chunkSize - 1, n)
-
-		if os.clock() - frameStart > budget then
-			task.wait()
-			frameStart = os.clock()
-		end
-
-		pending += 1
-		task.spawn(function()
-			local ok, _ = runJob(self, "pf_map_into", mod, parentTask, start, finish, data, target)
-			if not ok then _failed = true end
-			pending -= 1
-			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then 
-				task.spawn(thread) 
-			end
-		end)
-	end
-
-	loopFinished = true
-	if pending > 0 then coroutine.yield() end
-	if _failed and self.config.onError then self.config.onError("mapInto failed") end
+	-- a plain input travels one slice per chunk, not whole for every chunk
+	local isShared = typeof(data) == "SharedTable"
+	local failed = false
+	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
+		local input = if isShared then data else table.move(data, start, finish, 1, table.create(finish - start + 1))
+		local ok = runJob(self, "pf_map_into", mod, parentTask, start, finish, input, target, not isShared)
+		if not ok then failed = true end
+	end)
+	if failed then reportError(self, "mapInto failed") end
 end
 
 function Pool:mapBuffer(data: buffer, stride: number, mod: ModuleScript, parentTask: any?): {any}
-	local n = buffer.len(data) / stride
+	local n = buffer.len(data) // stride
 	if n == 0 then return {} end
 
 	if not self.warmed[mod] then self:prewarm(mod) end
@@ -815,51 +908,23 @@ function Pool:mapBuffer(data: buffer, stride: number, mod: ModuleScript, parentT
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local pending = 0
 	local results = table.create(n)
-	local thread = coroutine.running()
-	local _failed = false
-	local loopFinished = false
+	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
+		local offset = (start - 1) * stride
+		local byteSize = (finish - start + 1) * stride
+		local chunk = buffer.create(byteSize)
+		buffer.copy(chunk, 0, data, offset, byteSize)
 
-	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
-
-	for start = 1, n, chunkSize do
-		local finish = math.min(start + chunkSize - 1, n)
-
-		if os.clock() - frameStart > budget then
-			task.wait()
-			frameStart = os.clock()
+		local ok, res = runJob(self, "pf_map_buffer", mod, parentTask, chunk, stride)
+		if ok and res then
+			table.move(res, 1, finish - start + 1, start, results)
 		end
-
-		pending += 1
-		task.spawn(function()
-			local offset = (start - 1) * stride
-			local byteSize = (finish - start + 1) * stride
-			local chunk = buffer.create(byteSize)
-			buffer.copy(chunk, 0, data, offset, byteSize)
-
-			local ok, res = runJob(self, "pf_map_buffer", mod, parentTask, chunk, stride)
-			if ok and res then
-				table.move(res, 1, finish - start + 1, start, results)
-			else
-				_failed = true
-			end
-
-			pending -= 1
-			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then 
-				task.spawn(thread) 
-			end
-		end)
-	end
-
-	loopFinished = true
-	if pending > 0 then coroutine.yield() end
+	end)
 	return results
 end
 
 function Pool:mapBufferOut(data: buffer, stride: number, outStride: number, mod: ModuleScript, parentTask: any?): buffer
-	local n = buffer.len(data) / stride
+	local n = buffer.len(data) // stride
 	if n == 0 then return buffer.create(0) end
 
 	if not self.warmed[mod] then self:prewarm(mod) end
@@ -870,94 +935,102 @@ function Pool:mapBufferOut(data: buffer, stride: number, outStride: number, mod:
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local pending = 0
 	local resultBuf = buffer.create(n * outStride)
-	local thread = coroutine.running()
-	local _failed = false
-	local loopFinished = false
+	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
+		local offset = (start - 1) * stride
+		local byteSize = (finish - start + 1) * stride
+		local chunk = buffer.create(byteSize)
+		buffer.copy(chunk, 0, data, offset, byteSize)
 
-	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
-
-	for start = 1, n, chunkSize do
-		if parentTask and parentTask:IsCancelled() then break end
-		local finish = math.min(start + chunkSize - 1, n)
-
-		if os.clock() - frameStart > budget then
-			task.wait()
-			frameStart = os.clock()
+		local ok, res = runJob(self, "pf_map_buffer_out", mod, parentTask, chunk, stride, outStride)
+		if ok and typeof(res) == "buffer" then
+			buffer.copy(resultBuf, (start - 1) * outStride, res, 0, buffer.len(res))
 		end
-
-		pending += 1
-		task.spawn(function()
-			local offset = (start - 1) * stride
-			local byteSize = (finish - start + 1) * stride
-			local chunk = buffer.create(byteSize)
-			buffer.copy(chunk, 0, data, offset, byteSize)
-
-			local ok, res = runJob(self, "pf_map_buffer_out", mod, parentTask, chunk, stride, outStride)
-			if ok and typeof(res) == "buffer" then
-				buffer.copy(resultBuf, (start - 1) * outStride, res, 0, buffer.len(res))
-			else
-				_failed = true
-			end
-
-			pending -= 1
-			if pending == 0 and loopFinished and coroutine.status(thread) == "suspended" then 
-				task.spawn(thread) 
-			end
-		end)
-	end
-
-	loopFinished = true
-	if pending > 0 then coroutine.yield() end
+	end)
 	return resultBuf
 end
 
+-- Loads `mod` on every ready worker and waits (at most 5 s) for each to confirm. Only a module every worker
+-- loaded counts as warm.
 function Pool:prewarm(mod: ModuleScript)
-	if self.warmed[mod] then return end
-	self.warmed[mod] = true
+	if self.warmed[mod] or self.dead then return end
 
-	local count = #self.workers
-	local pending = count
-	local done = Instance.new("BindableEvent")
-
-	for i = 1, count do
-		task.spawn(function()
-			pcall(function()
-				self.workers[i]:SendMessage("pf_warmup", mod)
-			end)
-			pending -= 1
-			if pending == 0 then done:Fire() end
-		end)
+	local inflight = self.warmups[mod]
+	if inflight then
+		-- another caller is already warming this module: wait for it
+		table.insert(inflight.threads, coroutine.running())
+		coroutine.yield()
+		return
 	end
 
-	task.delay(5, function()
-		if pending > 0 then
-			pending = 0
-			done:Fire()
+	local actors = {}
+	for idx, actor in self.workers do
+		if self.ready[idx] then table.insert(actors, actor) end
+	end
+	if #actors == 0 then return end
+
+	inflight = { threads = { coroutine.running() }, remaining = #actors, ok = true, done = false }
+	local function complete(ok: boolean)
+		if inflight.done then return end
+		inflight.done = true
+		self.warmups[mod] = nil
+		if ok and not self.dead then self.warmed[mod] = true end
+		for _, thread in inflight.threads do
+			if coroutine.status(thread) == "suspended" then task.spawn(thread) end
 		end
-	end)
-
-	if pending > 0 then
-		done.Event:Wait()
 	end
-	done:Destroy()
+	inflight.ack = function(ok: boolean)
+		if not ok then inflight.ok = false end
+		inflight.remaining -= 1
+		if inflight.remaining <= 0 then complete(inflight.ok) end
+	end
+	inflight.complete = complete
+	self.warmups[mod] = inflight
+
+	for _, actor in actors do
+		local sent = pcall(actor.SendMessage, actor, "pf_warmup", mod)
+		if not sent then inflight.ack(false) end
+	end
+	local guard = task.delay(5, function() complete(false) end)
+	if not inflight.done then coroutine.yield() end
+	pcall(task.cancel, guard)
 end
 
 function Pool:destroy()
 	if self.dead then return end
 	self.dead = true
+
 	-- settle any futures still waiting in the submit buffer
 	for _, job in self.pending do
 		job.future:Cancel()
 	end
 	table.clear(self.pending)
+
+	-- in-flight jobs fail, which wakes the calls that sent them
+	for idx, job in self.busy do
+		self.busy[idx] = nil
+		settleJob(job, false, nil, failureList("pool is destroyed"))
+	end
+
+	-- everyone waiting for a worker or a prewarm wakes up
+	while self.waitHead <= self.waitTail do
+		local entry = self.waiters[self.waitHead]
+		self.waiters[self.waitHead] = nil
+		self.waitHead += 1
+		if entry and not entry.done then
+			entry.done = true
+			if entry.timer then pcall(task.cancel, entry.timer) end
+			task.spawn(entry.thread, nil)
+		end
+	end
+	for _, warmup in self.warmups do warmup.complete(false) end
+
 	self.event:Destroy()
-	for _, a in self.workers do a:Destroy() end
+	for _, a in self.workers do pcall(a.Destroy, a) end
+	if self.ownedContainer then pcall(self.ownedContainer.Destroy, self.ownedContainer) end
 	table.clear(self.workers)
 	table.clear(self.free)
-	table.clear(self.handlers)
+	table.clear(self.index)
 	table.clear(self.waiters)
 end
 
@@ -969,14 +1042,17 @@ function Pool:isClientPool() return game:GetService("RunService"):IsClient() end
 function Pool:getStats()
 	local s = self.stats
 	local free = #self.free
-	local queued = self.waitTail - self.waitHead + 1
-	if queued < 0 then queued = 0 end
+	local queued = 0
+	for i = self.waitHead, self.waitTail do
+		local entry = self.waiters[i]
+		if entry and not entry.done then queued += 1 end
+	end
 
-	-- per-worker last measured compute time, read from the actor attributes
+	-- per-worker last measured compute time, as each worker's last reply reported it
 	local lastRunMs = table.create(self.size)
 	for i = 1, self.size do
 		local a = self.workers[i]
-		lastRunMs[i] = (a and a:GetAttribute("PF_LastRunMs")) or 0
+		lastRunMs[i] = s.lastRunMs[i] or (a and a:GetAttribute("PF_LastRunMs")) or 0
 	end
 
 	-- learned per-element cost (ms) keyed by module name
@@ -994,6 +1070,7 @@ function Pool:getStats()
 		completed = s.completed,
 		failed = s.failed,
 		timedOut = s.timedOut,
+		replaced = s.replaced,
 		avgRoundTripMs = s.avgRoundTripMs,
 		latencyFloorMs = s.latencyFloorMs,
 		perWorker = table.clone(s.perWorker),

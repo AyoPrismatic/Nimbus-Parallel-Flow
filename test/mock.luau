@@ -69,7 +69,7 @@ local function deepCopy(v, seen)
 		local b = buffer.create(buffer.len(v))
 		buffer.copy(b, 0, v, 0)
 		return b
-	elseif t == "table" and not rawget(v, "__mockInstance") then
+	elseif t == "table" and not rawget(v, "__mockInstance") and not rawget(v, "__sharedTable") then
 		seen = seen or {}
 		if seen[v] then error("cyclic table in a message") end
 		seen[v] = true
@@ -83,6 +83,7 @@ end
 
 local function mockTypeof(v)
 	if type(v) == "table" and rawget(v, "__mockInstance") then return "Instance" end
+	if type(v) == "table" and rawget(v, "__sharedTable") then return "SharedTable" end
 	return builtinTypeof(v)
 end
 
@@ -115,6 +116,8 @@ function M.new(options: {client: boolean?}?)
 				return {IsClient = function() return opts.client == true end, IsServer = function() return opts.client ~= true end}
 			elseif name == "Players" then
 				return {LocalPlayer = world.localPlayer}
+			elseif name == "ServerScriptService" then
+				return world.serverScriptService
 			end
 			error("mock game: no service " .. name)
 		end,
@@ -205,7 +208,9 @@ function M.new(options: {client: boolean?}?)
 		return inst
 	end
 
-	world.localPlayer = {PlayerScripts = Instance.new("Folder")}
+	world.localPlayer = make("Player", "LocalPlayer")
+	make("PlayerScripts", "PlayerScripts").Parent = world.localPlayer
+	world.serverScriptService = make("ServerScriptService", "ServerScriptService")
 
 	-- The library as Rojo builds it: a ModuleScript with Engine, PFTask, Serializer and TypeCodecs children.
 	local codecs = load("TypeCodecs.luau", {Parent = {}})

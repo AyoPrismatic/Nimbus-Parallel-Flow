@@ -14,18 +14,8 @@ local function pool(config, options)
 	return w, p
 end
 
--- Upstream bugs reproduced here (reviews: .fork-batch/reviews/Nimbus-sol61.md and -sol62.md), marked until fixed.
-H.known("P03", "the worker loops over #args, so a nil argument skips the kernel (6.1 R11, 6.2 #06)")
-H.known("P04", "dispatch decodes with `enc and decode(enc) or nil`, turning false into nil (R15, #07)")
-H.known("P06", "a timed-out worker is never returned or replaced (R04, #01)")
-H.known("P08", "a cancelled reply releases the worker twice and never resumes runJob (R01, #02)")
-H.known("P09", "destroy cancels only unsent futures; in-flight ones never settle (R02, #03)")
-H.known("P10", "FilterAsync has no pcall, so a strict-mode error leaves its future pending (R06, #04)")
-H.known("P11", "4 jobs on 3 workers are split 2+2, leaving one worker idle (#11)")
-H.known("P12", "client pools clone the server Script runner, which never runs on a client (R08, #08)")
-H.known("P13", "prewarm marks a module warm before any worker has loaded it (R14, #09)")
-H.known("P14", "calibration runs the kernel locally and again on a worker, then the map runs it (R12, R13, #15)")
-H.known("P15", "pf_task returns without replying when its module fails to load (#01)")
+-- Upstream bugs reproduced here (reviews: .fork-batch/reviews/Nimbus-sol61.md and -sol62.md) are marked with
+-- H.known(id, why) until fixed. P03, P04 and P06-P15 were; all are fixed (see CHANGELOG.md).
 
 local function settled(f) return f:IsCompleted() or f:IsCancelled() end
 
@@ -199,6 +189,89 @@ test("P15", "dispatch with a module that fails to load returns at once and keeps
 	task.spawn(function() second = p:dispatch(good, 1) end)
 	w.flush()
 	assert(second == 2, "the worker was lost: got " .. tostring(second))
+end)
+
+test("P16", "jobs cancelled before their batch is sent never run", function()
+	local w, p = pool({size = 1, timeout = 1})
+	local echo = w.module("Echo", function(x) return x end)
+	local keep, drop = p:submit(echo, 1), p:submit(echo, 2)
+	drop:Cancel()
+	w.flush()
+	assert(keep.result == 1 and w.kernelRuns.Echo == 1, "kernel runs: " .. tostring(w.kernelRuns.Echo))
+end)
+
+test("P17", "submit traffic updates the round-trip statistics", function()
+	local w, p = pool({size = 2, timeout = 1})
+	local echo = w.module("Echo", function(x) return x end)
+	for i = 1, 4 do p:submit(echo, i) end
+	w.flush()
+	local s = p:getStats()
+	assert(s.completed == 4 and s.avgRoundTripMs > 0, "completed " .. s.completed .. ", rt " .. s.avgRoundTripMs)
+end)
+
+test("P18", "mapInto sends each chunk only its own slice of a plain input", function()
+	local w, p = pool({size = 2, timeout = 1, maxChunkSize = 5})
+	local square = w.module("Square", function(x) return x * x end)
+	local data, target = {}, {__sharedTable = true}
+	for i = 1, 20 do data[i] = i end
+	task.spawn(function() p:mapInto(data, target, square) end)
+	w.flush(12)
+	for _, s in w.sends do
+		if s.topic == "pf_map_into" then
+			local chunk = s.args[4]
+			assert(#chunk == s.args[3] - s.args[2] + 1, "a chunk carried " .. #chunk .. " elements")
+		end
+	end
+	for i = 1, 20 do assert(target[i] == i * i, "target[" .. i .. "] = " .. tostring(target[i])) end
+end)
+
+test("P19", "an argument that can't be encoded fails its job and keeps the worker", function()
+	local w, p = pool({size = 1, timeout = 1})
+	local echo = w.module("Echo", function(x) return x end)
+	local cyclic = {}
+	cyclic.self = cyclic
+	local deep = cyclic
+	for _ = 1, 80 do deep = {deep} end
+	local bad = p:submit(echo, deep)
+	w.flush()
+	assert(bad:IsCompleted() and not bad.ok, "the job with a cyclic argument did not fail")
+	local good = p:submit(echo, 5)
+	w.flush()
+	assert(good.result == 5, "the worker was stranded")
+end)
+
+test("P20", "a batch of buffers travels without the serializer, both ways", function()
+	local w, p = pool({size = 1, timeout = 1})
+	local same = w.module("Same", function(b) return b end)
+	local b = buffer.create(64)
+	buffer.writeu32(b, 0, 12345)
+	local f = p:submit(same, b)
+	w.flush()
+	local batch
+	for _, s in w.sends do if s.topic == "pf_batch" then batch = s end end
+	assert(batch and batch.args[4] == true and typeof(batch.args[2][1]) == "buffer", "the batch was serialized")
+	assert(typeof(f.result) == "buffer" and buffer.readu32(f.result, 0) == 12345, "wrong result")
+end)
+
+test("P21", "mapTablesAsync keeps its per-element errors", function()
+	local w, p = pool({size = 1, timeout = 1})
+	local picky = w.module("Picky", function(x) if x == 2 then error("no twos") end return x end)
+	local f = p:mapTablesAsync({1, 2, 3}, picky)
+	w.flush(12)
+	assert(f:IsCompleted() and f.errors and f.errors[1] and f.errors[1].index == 2, "errors: " .. H.show(f.errors))
+end)
+
+test("P22", "workers whose runner can't start never take jobs, and those jobs fail after the timeout", function()
+	-- force the server runner on a client: it never starts
+	local w2 = Mock.new({client = true})
+	local p2
+	task.spawn(function() p2 = w2.Flow.createPool({size = 1, timeout = 0.2, runner = w2.library.Engine.Runner}) end)
+	task.wait(5.3)
+	assert(p2 and p2:getFreeCount() == 0, "a worker that never started was marked free")
+	local echo = w2.module("Echo", function(x) return x end)
+	local f = p2:submit(echo, 1)
+	task.wait(0.4)
+	assert(f:IsCompleted() and not f.ok, "the job neither ran nor failed")
 end)
 
 H.finish("test/pool_tests.json")

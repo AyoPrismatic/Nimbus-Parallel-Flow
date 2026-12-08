@@ -21,7 +21,7 @@ local Pool = {}
 Pool.__index = Pool
 
 -- helper to create actors
-local function spawn(runner: Script, container: Instance, event: BindableEvent, index: number): Actor
+local function spawn(runner: BaseScript, container: Instance, event: BindableEvent, index: number): Actor
 	local actor = Instance.new("Actor")
 	actor.Name = "PF_" .. index
 	runner:Clone().Parent = actor
@@ -31,6 +31,10 @@ local function spawn(runner: Script, container: Instance, event: BindableEvent, 
 	ref.Name = "PF_ResultEvent"
 	ref.Value = event
 	ref.Parent = actor
+	local library = Instance.new("ObjectValue")
+	library.Name = "PF_Library"
+	library.Value = script
+	library.Parent = actor
 
 	actor.Parent = container
 	return actor
@@ -149,8 +153,8 @@ function Flow.createPool(config)
 
 	local size = math.clamp(cfg.size or (isClient and 3 or 4), 1, maxThreadsForPlatform)
 	local event = Instance.new("BindableEvent")
-	local container = script.Engine
-	local runner = container.Runner
+	local container = cfg.container or script.Engine
+	local runner = cfg.runner or script.Engine.Runner
 
 	local p = setmetatable({}, Pool)
 	p.workers = table.create(size)

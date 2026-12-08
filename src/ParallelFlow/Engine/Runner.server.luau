@@ -3,8 +3,9 @@ local actor = script:GetActor()
 if not actor then return end
 
 -- setup the engine
--- NOTE: script.Parent is the Actor, script.Parent.Parent is the Engine folder, script.Parent.Parent.Parent is ParallelFlow
-local lib = require(script.Parent.Parent.Parent.Serializer)
-local engine = require(script.Parent.Parent.Runtime)
+local ref = actor:FindFirstChild("PF_Library")
+local library = if ref then ref.Value else script.Parent.Parent.Parent
+local lib = require(library.Serializer)
+local engine = require(library.Engine.Runtime)
 
 engine.start(actor, lib)

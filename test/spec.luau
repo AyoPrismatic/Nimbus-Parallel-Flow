@@ -7,15 +7,8 @@ local test, same, expectSame = H.test, H.same, H.expectSame
 local Serializer, TypeCodecs = H.fresh()
 local PFTask = H.load("PFTask.luau")
 
--- Upstream bugs found by this spec at 542f0fb. Each test stays, marked, until its fix lands.
-H.known("S02", "-0 takes the int32 path and decodes as +0")
-H.known("S08", "a table with #t > 0 is encoded as an array, so its other keys are dropped")
-H.known("S09", "arrays longer than 8 that start with a number are assumed to hold only numbers")
-H.known("S10", "arrays longer than 8 that start with a Vector3 are assumed to hold only Vector3s")
-H.known("S11", "random arrays hit the same number-array assumption as S09")
-H.known("S18", "no cycle check: a self-referencing table recurses until the stack overflows")
-H.known("R06", "the EnumItem codec decodes to its Value number, not the EnumItem")
-H.known("T03", "Serializer copies the codec registry once at load, so later register() calls are ignored")
+-- Upstream bugs found by this spec at 542f0fb are marked here with H.known(id, why) until their fix lands.
+-- All nine (S02, S08, S09, S10, S11, S18, R06, T03, F08) are fixed; see CHANGELOG.md.
 
 -- Serializer: Luau values ------------------------------------------------------------------------------------------
 
@@ -279,6 +272,34 @@ test("T04", "two VMs that load the library assign the same type ids", function()
 	for name, v in roblox do
 		assert(buffer.readu8(A.encode(v), 0) == buffer.readu8(B.encode(v), 0), "id differs for " .. name)
 	end
+end)
+
+-- Font has no built-in codec, so it stands in for a user's own type.
+local function fontCodec()
+	return {
+		stride = 2,
+		encode = function(b, o, f) buffer.writeu16(b, o, f.Weight.Value) end,
+		decode = function(b, o)
+			return R.Font.new("rbxasset://fonts/families/SourceSansPro.json", R.Enum.FontWeight:FromValue(buffer.readu16(b, o)))
+		end,
+	}
+end
+
+test("T05", "a type registered after load travels by name and round-trips, also in a table", function()
+	local S, C = H.fresh()
+	C.register("Font", fontCodec())
+	local f = R.Font.new("rbxasset://fonts/families/SourceSansPro.json", R.Enum.FontWeight.Bold)
+	local got = S.decode(S.encode({f, "after"}))
+	assert(typeof(got[1]) == "Font" and got[1].Weight == R.Enum.FontWeight.Bold and got[2] == "after", H.show(got))
+end)
+
+test("T06", "a VM without that codec decodes the value as nil, warns, and keeps reading", function()
+	local A, CA = H.fresh()
+	CA.register("Font", fontCodec())
+	local B = H.fresh()
+	local got = B.decode(A.encode({1, R.Font.new("rbxasset://fonts/families/SourceSansPro.json"), 3}))
+	assert(got[1] == 1 and got[2] == nil and got[3] == 3, H.show(got))
+	assert(#H.warnings == 1 and string.find(H.warnings[1], "Font"), "expected one warning naming Font")
 end)
 
 -- PFTask (Future) --------------------------------------------------------------------------------------------------

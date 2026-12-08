@@ -18,11 +18,15 @@ local T_AV3   = 11
 local T_BUF   = 12
 local T_ACF   = 13
 local T_SMAP  = 14
+local T_CUSTOM = 15 -- a codec outside the built-in set, tagged by type name
+
+-- Tables nested deeper than this are checked for cycles, so ordinary (shallow) data pays nothing for the check.
+local CYCLE_CHECK_DEPTH = 64
 
 -- Each encode uses its own state (buf/size/pos) so concurrent or re-entrant
 -- encodes never corrupt a shared buffer. States are recycled via a small
 -- free-list to keep buffer reuse (no per-call allocation on the hot path).
-type EncState = { buf: buffer, size: number, pos: number }
+type EncState = { buf: buffer, size: number, pos: number, seen: {[any]: boolean} }
 local freeStates: {EncState} = {}
 
 local function acquire(): EncState
@@ -31,7 +35,7 @@ local function acquire(): EncState
 		st.pos = 0
 		return st
 	end
-	return { buf = buffer.create(4096), size = 4096, pos = 0 }
+	return { buf = buffer.create(4096), size = 4096, pos = 0, seen = {} }
 end
 
 local function release(st: EncState)
@@ -40,34 +44,26 @@ local function release(st: EncState)
 	end
 end
 
--- fast lookup for centralized codecs
+-- Codecs are looked up in the registry when used, so a codec registered or replaced after this module loaded
+-- takes effect. Built-in types keep fixed ids (sorted by name), so every VM agrees on them whatever else it
+-- registered; any other type travels with its name.
 local registry = TypeCodecs._getRegistry()
-local typeMap: {[string]: {id: number, stride: number, encode: any, decode: any}} = {}
+local typeMap: {[string]: {id: number, name: string}} = {}
+local idToCodec: {[number]: {id: number, name: string}} = {}
 
--- map legacy IDs to their codecs
-typeMap["Vector3"] = {id = T_V3, stride = 12, encode = registry.Vector3.encode, decode = registry.Vector3.decode}
-typeMap["CFrame"] = {id = T_CF, stride = 48, encode = registry.CFrame.encode, decode = registry.CFrame.decode}
-
--- cache commonly used locals
-local encodeV3 = typeMap.Vector3.encode
-local encodeCF = typeMap.CFrame.encode
-
--- populate the rest of the codecs with generic IDs (starting from 50 to avoid any overlap)
+local function addBuiltin(name: string, id: number)
+	local info = {id = id, name = name}
+	typeMap[name] = info
+	idToCodec[id] = info
+end
+addBuiltin("Vector3", T_V3)
+addBuiltin("CFrame", T_CF)
 local nextId = 50
-for name, codec in registry do
+for _, name in TypeCodecs._builtinNames() do
 	if name == "Vector3" or name == "CFrame" then continue end
-	typeMap[name] = {
-		id = nextId,
-		stride = codec.stride,
-		encode = codec.encode,
-		decode = codec.decode
-	}
+	addBuiltin(name, nextId)
 	nextId += 1
 end
-
--- reverse lookup for decoding
-local idToCodec = {}
-for name, info in typeMap do idToCodec[info.id] = info end
 
 -- make sure the encode state has enough space
 local function grow(st, n)
@@ -79,8 +75,64 @@ local function grow(st, n)
 	end
 end
 
+-- Arrays (longer than 8) of only numbers, only Vector3s or only CFrames use a packed layout. Returns false,
+-- having written nothing, as soon as an element of another type turns up.
+local function writePacked(st, v, n: number): boolean
+	local first = v[1]
+	local start = st.pos
+	if type(first) == "number" then
+		grow(st, 5 + n * 8)
+		local buf, pos = st.buf, start + 5
+		for i = 1, n do
+			local x = v[i]
+			if type(x) ~= "number" then return false end
+			buffer.writef64(buf, pos, x)
+			pos += 8
+		end
+		buffer.writeu8(buf, start, T_ANUM)
+		buffer.writeu32(buf, start + 1, n)
+		st.pos = pos
+		return true
+	end
+	local kind = typeof(first)
+	if kind == "Vector3" then
+		grow(st, 5 + n * 12)
+		local buf, pos = st.buf, start + 5
+		for i = 1, n do
+			local x = v[i]
+			if typeof(x) ~= "Vector3" then return false end
+			buffer.writef32(buf, pos, x.X)
+			buffer.writef32(buf, pos + 4, x.Y)
+			buffer.writef32(buf, pos + 8, x.Z)
+			pos += 12
+		end
+		buffer.writeu8(buf, start, T_AV3)
+		buffer.writeu32(buf, start + 1, n)
+		st.pos = pos
+		return true
+	elseif kind == "CFrame" then
+		grow(st, 5 + n * 48)
+		local buf, pos = st.buf, start + 5
+		for i = 1, n do
+			local x = v[i]
+			if typeof(x) ~= "CFrame" then return false end
+			local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = x:GetComponents()
+			buffer.writef32(buf, pos, px); buffer.writef32(buf, pos + 4, py); buffer.writef32(buf, pos + 8, pz)
+			buffer.writef32(buf, pos + 12, r00); buffer.writef32(buf, pos + 16, r01); buffer.writef32(buf, pos + 20, r02)
+			buffer.writef32(buf, pos + 24, r10); buffer.writef32(buf, pos + 28, r11); buffer.writef32(buf, pos + 32, r12)
+			buffer.writef32(buf, pos + 36, r20); buffer.writef32(buf, pos + 40, r21); buffer.writef32(buf, pos + 44, r22)
+			pos += 48
+		end
+		buffer.writeu8(buf, start, T_ACF)
+		buffer.writeu32(buf, start + 1, n)
+		st.pos = pos
+		return true
+	end
+	return false
+end
+
 -- write any value into the encode state's buffer
-local function write(st, v)
+local function write(st, v, depth: number)
 	local t = type(v)
 
 	if v == nil then
@@ -93,7 +145,8 @@ local function write(st, v)
 		buffer.writeu8(st.buf, st.pos + 1, v and 1 or 0)
 		st.pos += 2
 	elseif t == "number" then
-		if v == math.floor(v) and v >= -2147483648 and v <= 2147483647 then
+		-- -0 takes the float path: an int32 can't carry its sign.
+		if v == math.floor(v) and v >= -2147483648 and v <= 2147483647 and (v ~= 0 or 1 / v > 0) then
 			grow(st, 5)
 			buffer.writeu8(st.buf, st.pos, T_INT)
 			buffer.writei32(st.buf, st.pos + 1, v)
@@ -112,45 +165,33 @@ local function write(st, v)
 		buffer.writestring(st.buf, st.pos + 5, v)
 		st.pos += 5 + len
 	elseif t == "table" then
+		depth += 1
+		local seen = nil
+		if depth > CYCLE_CHECK_DEPTH then
+			seen = st.seen
+			if seen[v] then error("Serializer: cannot encode a table that contains itself", 0) end
+			seen[v] = true
+		end
+		-- Only a table whose keys are exactly 1..#v is an array; anything else keeps every key as a map.
 		local n = #v
-		if n > 0 or next(v) == nil then
-			if n > 8 then
-				local first = v[1]
-				if type(first) == "number" then
-					grow(st, 5 + n * 8)
-					buffer.writeu8(st.buf, st.pos, T_ANUM)
-					buffer.writeu32(st.buf, st.pos + 1, n)
-					st.pos += 5
-					for i = 1, n do buffer.writef64(st.buf, st.pos, v[i]); st.pos += 8 end
-					return
-				elseif typeof(first) == "Vector3" then
-					grow(st, 5 + n * 12)
-					buffer.writeu8(st.buf, st.pos, T_AV3)
-					buffer.writeu32(st.buf, st.pos + 1, n)
-					st.pos += 5
-					for i = 1, n do encodeV3(st.buf, st.pos, v[i]); st.pos += 12 end
-					return
-				elseif typeof(first) == "CFrame" then
-					grow(st, 5 + n * 48)
-					buffer.writeu8(st.buf, st.pos, T_ACF)
-					buffer.writeu32(st.buf, st.pos + 1, n)
-					st.pos += 5
-					for i = 1, n do encodeCF(st.buf, st.pos, v[i]); st.pos += 48 end
-					return
-				end
+		local count = 0
+		for _ in v do count += 1 end
+		if count == n then
+			if not (n > 8 and writePacked(st, v, n)) then
+				grow(st, 5)
+				buffer.writeu8(st.buf, st.pos, T_ARR)
+				buffer.writeu32(st.buf, st.pos + 1, n)
+				st.pos += 5
+				for i = 1, n do write(st, v[i], depth) end
 			end
-			grow(st, 5)
-			buffer.writeu8(st.buf, st.pos, T_ARR)
-			buffer.writeu32(st.buf, st.pos + 1, n)
-			st.pos += 5
-			for i = 1, n do write(st, v[i]) end
 		else
 			grow(st, 5)
 			buffer.writeu8(st.buf, st.pos, T_MAP)
-			local count = 0; for _ in v do count += 1 end
-			buffer.writeu32(st.buf, st.pos + 1, count); st.pos += 5
-			for k, val in v do write(st, k); write(st, val) end
+			buffer.writeu32(st.buf, st.pos + 1, count)
+			st.pos += 5
+			for k, val in v do write(st, k, depth); write(st, val, depth) end
 		end
+		if seen then seen[v] = nil end
 	elseif typeof(v) == "buffer" then
 		local len = buffer.len(v)
 		grow(st, 5 + len)
@@ -161,28 +202,33 @@ local function write(st, v)
 	else
 		-- roblox type centralization
 		local typeName = typeof(v)
+		local codec = registry[typeName]
 		local info = typeMap[typeName]
-		if info then
-			local stride = info.stride
+		if info and codec then
+			local stride = codec.stride
 			if stride > 0 then
 				grow(st, 1 + stride)
 				buffer.writeu8(st.buf, st.pos, info.id)
-				info.encode(st.buf, st.pos + 1, v)
+				codec.encode(st.buf, st.pos + 1, v)
 				st.pos += 1 + stride
 			else
-				-- variable length (sequences)
-				grow(st, 1024)
+				-- variable length (sequences): one count byte, then 16 (color) or 12 (number) bytes per keypoint
+				local size = #(v :: any).Keypoints * (if typeName == "ColorSequence" then 16 else 12)
+				grow(st, 2 + size)
 				buffer.writeu8(st.buf, st.pos, info.id)
-				local startPos = st.pos + 1
-				info.encode(st.buf, startPos, v)
-				if typeName == "ColorSequence" then
-					st.pos = startPos + 1 + (#(v :: any).Keypoints * 16)
-				elseif typeName == "NumberSequence" then
-					st.pos = startPos + 1 + (#(v :: any).Keypoints * 12)
-				else
-					st.pos = startPos + 1 -- fallback for empty or unknown var-len
-				end
+				codec.encode(st.buf, st.pos + 1, v)
+				st.pos += 2 + size
 			end
+		elseif codec and codec.stride > 0 and #typeName < 256 then
+			local stride = codec.stride
+			local len = #typeName
+			grow(st, 6 + len + stride)
+			buffer.writeu8(st.buf, st.pos, T_CUSTOM)
+			buffer.writeu8(st.buf, st.pos + 1, len)
+			buffer.writestring(st.buf, st.pos + 2, typeName)
+			buffer.writeu32(st.buf, st.pos + 2 + len, stride)
+			codec.encode(st.buf, st.pos + 6 + len, v)
+			st.pos += 6 + len + stride
 		else
 			warn("unsupported type: " .. typeName)
 			grow(st, 1); buffer.writeu8(st.buf, st.pos, T_NIL); st.pos += 1
@@ -224,14 +270,23 @@ local function read(buf, offset)
 	elseif id == T_AV3 then
 		local n = buffer.readu32(buf, offset); offset += 4
 		local res = table.create(n)
-		local decV3 = registry.Vector3.decode
-		for i = 1, n do res[i] = decV3(buf, offset); offset += 12 end
+		for i = 1, n do
+			res[i] = Vector3.new(buffer.readf32(buf, offset), buffer.readf32(buf, offset + 4), buffer.readf32(buf, offset + 8))
+			offset += 12
+		end
 		return res, offset
 	elseif id == T_ACF then
 		local n = buffer.readu32(buf, offset); offset += 4
 		local res = table.create(n)
-		local decCF = registry.CFrame.decode
-		for i = 1, n do res[i] = decCF(buf, offset); offset += 48 end
+		for i = 1, n do
+			res[i] = CFrame.new(
+				buffer.readf32(buf, offset), buffer.readf32(buf, offset + 4), buffer.readf32(buf, offset + 8),
+				buffer.readf32(buf, offset + 12), buffer.readf32(buf, offset + 16), buffer.readf32(buf, offset + 20),
+				buffer.readf32(buf, offset + 24), buffer.readf32(buf, offset + 28), buffer.readf32(buf, offset + 32),
+				buffer.readf32(buf, offset + 36), buffer.readf32(buf, offset + 40), buffer.readf32(buf, offset + 44)
+			)
+			offset += 48
+		end
 		return res, offset
 	elseif id == T_SMAP then
 		local n = buffer.readu32(buf, offset)
@@ -252,29 +307,35 @@ local function read(buf, offset)
 			res[i] = item
 		end
 		return res, offset
+	elseif id == T_CUSTOM then
+		local len = buffer.readu8(buf, offset)
+		local name = buffer.readstring(buf, offset + 1, len)
+		local stride = buffer.readu32(buf, offset + 1 + len)
+		offset += 5 + len
+		local codec = registry[name]
+		if codec and codec.stride == stride then
+			return codec.decode(buf, offset), offset + stride
+		end
+		warn("no matching codec for " .. name .. "; register it in every VM that decodes it")
+		return nil, offset + stride
 	else
 		-- centralized numeric ID lookup
 		local info = idToCodec[id]
-		if info then
-			local res = info.decode(buf, offset)
-			local stride = info.stride
+		local codec = info and registry[info.name]
+		if codec then
+			local res = codec.decode(buf, offset)
+			local stride = codec.stride
 			if stride > 0 then
 				offset += stride
 			else
 				-- variable length offset reconstruction
 				local count = buffer.readu8(buf, offset)
-				if info.id == typeMap.ColorSequence.id then
-					offset += 1 + count * 16
-				elseif info.id == typeMap.NumberSequence.id then
-					offset += 1 + count * 12
-				else
-					offset += 1
-				end
+				offset += 1 + count * (if info.name == "ColorSequence" then 16 else 12)
 			end
 			return res, offset
 		end
 	end
-	
+
 	warn("unknown type id: " .. id)
 	return nil, offset
 end
@@ -313,10 +374,10 @@ function lib.encode(v, startIdx, endIdx)
 					buffer.writeu32(st.buf, st.pos + 1, n)
 					buffer.writeu8(st.buf, st.pos + 5, keyCount)
 					st.pos += 6
-					for _, k in keys do write(st, k) end
+					for _, k in keys do write(st, k, 1) end
 					for i = startIdx, endIdx do
 						local item = v[i]
-						for _, k in keys do write(st, item[k]) end
+						for _, k in keys do write(st, item[k], 1) end
 					end
 					local res = buffer.create(st.pos); buffer.copy(res, 0, st.buf, 0, st.pos)
 					release(st)
@@ -326,9 +387,9 @@ function lib.encode(v, startIdx, endIdx)
 		end
 
 		grow(st, 5); buffer.writeu8(st.buf, st.pos, T_ARR); buffer.writeu32(st.buf, st.pos + 1, n); st.pos += 5
-		for i = startIdx, endIdx do write(st, v[i]) end
+		for i = startIdx, endIdx do write(st, v[i], 1) end
 	else
-		write(st, v)
+		write(st, v, 0)
 	end
 	local res = buffer.create(st.pos); buffer.copy(res, 0, st.buf, 0, st.pos)
 	release(st)
@@ -352,7 +413,7 @@ function lib.packVector3s(data)
 	local res = buffer.create(n * 12)
 	for i = 1, n do
 		local v = data[i]; local off = (i-1)*12
-		encodeV3(res, off, v)
+		buffer.writef32(res, off, v.X); buffer.writef32(res, off + 4, v.Y); buffer.writef32(res, off + 8, v.Z)
 	end
 	return res
 end
@@ -367,11 +428,12 @@ function lib.estimateSize(v)
 		return s
 	elseif typeof(v) == "buffer" then return 5 + buffer.len(v)
 	else
-		local info = typeMap[typeof(v)]
-		if info then
-			if info.stride > 0 then return 1 + info.stride end
-			if info.id == typeMap.ColorSequence.id then return 2 + #(v :: any).Keypoints * 16 end
-			if info.id == typeMap.NumberSequence.id then return 2 + #(v :: any).Keypoints * 12 end
+		local typeName = typeof(v)
+		local codec = registry[typeName]
+		if codec then
+			if codec.stride > 0 then return (if typeMap[typeName] then 1 else 6 + #typeName) + codec.stride end
+			if typeName == "ColorSequence" then return 2 + #(v :: any).Keypoints * 16 end
+			if typeName == "NumberSequence" then return 2 + #(v :: any).Keypoints * 12 end
 		end
 	end
 	return 1

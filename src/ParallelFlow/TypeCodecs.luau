@@ -38,6 +38,12 @@ function TypeCodecs._getRegistry()
 	return registry
 end
 
+-- The types registered by this module, sorted. Filled at the end of the file.
+local builtinNames: {string} = {}
+function TypeCodecs._builtinNames(): {string}
+	return builtinNames
+end
+
 TypeCodecs.register("Vector2", {
 	stride = 8,
 	encode = function(buf, offset, v: Vector2)
@@ -296,14 +302,29 @@ TypeCodecs.register("BrickColor", {
 	end,
 })
 
+-- An EnumItem travels as its Enum's position in Enum:GetEnums() plus its Value. Every VM in one process sees the
+-- same list, so the pair decodes back to the same EnumItem.
+local enumList: {Enum}?, enumIndex: {[string]: number}? = nil, nil
+local function enums(): ({Enum}, {[string]: number})
+	if not enumList then
+		local list, index = Enum:GetEnums(), {}
+		for i, e in list do index[tostring(e)] = i end
+		enumList, enumIndex = list, index
+	end
+	return enumList :: {Enum}, enumIndex :: {[string]: number}
+end
+
 TypeCodecs.register("EnumItem", {
 	stride = 8,
 	encode = function(buf, offset, e: EnumItem)
-		buffer.writeu32(buf, offset,     e.Value)
-		buffer.writeu32(buf, offset + 4, 0)
+		local _, index = enums()
+		buffer.writeu32(buf, offset,     index[tostring(e.EnumType)] or 0)
+		buffer.writei32(buf, offset + 4, e.Value)
 	end,
 	decode = function(buf, offset)
-		return buffer.readu32(buf, offset)
+		local list = enums()
+		local enum = list[buffer.readu32(buf, offset)]
+		return enum and enum:FromValue(buffer.readi32(buf, offset + 4))
 	end,
 })
 
@@ -544,5 +565,9 @@ TypeCodecs.register("PathWaypoint", {
 		)
 	end,
 })
+
+for name in registry do table.insert(builtinNames, name) end
+table.sort(builtinNames)
+table.freeze(builtinNames)
 
 return TypeCodecs

@@ -2,7 +2,7 @@
 > [Nimbus Parallel Flow](https://github.com/definitelynotnnova/Nimbus-Parallel-Flow) by definitelynotnnova (@nnoveil).
 > Its changes were made with AI assistance (Claude), from two independent AI reviews, and are checked by an offline
 > spec (`lune run test/spec`, `lune run test/pool_spec`). It is not affiliated with or endorsed by the upstream author.
-> Upstream isn't on Wally; this fork is:
+> This checkout is version `1.0.1` (unpublished). The Wally range below includes the published `1.0.0` and compatible patches.
 >
 > ```toml
 > ParallelFlow = "ayoprismatic/nimbus-parallel-flow@^1.0.0"

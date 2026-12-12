@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## ayoprismatic/nimbus-parallel-flow 1.0.1 (unreleased)
+
+- Reduced scalar encoding overhead for records and nested tables without changing the wire format or public API.
+
 ## ayoprismatic/nimbus-parallel-flow 1.0.0
 
 Fork of Nimbus Parallel Flow V20 (upstream `main` at 542f0fb, MIT). The public API is the same.

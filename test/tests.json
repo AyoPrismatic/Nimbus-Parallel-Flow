@@ -2,7 +2,7 @@
   "counts": {
     "fail": 0,
     "known_failure": 0,
-    "pass": 47
+    "pass": 53
   },
   "results": {
     "C01": {
@@ -167,6 +167,30 @@
     },
     "S18": {
       "name": "a table that contains itself is rejected with an error, not a crash",
+      "status": "pass"
+    },
+    "S19": {
+      "name": "a record slice shares keys and tags each value independently",
+      "status": "pass"
+    },
+    "S20": {
+      "name": "nested records stay ordinary arrays of maps inside a record slice",
+      "status": "pass"
+    },
+    "S21": {
+      "name": "nested numeric arrays switch to packed doubles at nine elements",
+      "status": "pass"
+    },
+    "S22": {
+      "name": "sparse nested tables keep their indices and decode independently",
+      "status": "pass"
+    },
+    "S23": {
+      "name": "rows of 255 keys use the record layout, 256 keys fall back to an array",
+      "status": "pass"
+    },
+    "S24": {
+      "name": "scalar writes preserve the prefix when they cross the initial buffer boundary",
       "status": "pass"
     },
     "T01": {

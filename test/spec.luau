@@ -241,6 +241,68 @@ test("R07", "a ColorSequence and NumberSequence with 20 keypoints round-trip", f
 	assert(#got[1].Keypoints == 20 and #got[2].Keypoints == 20 and got[3] == "after", "sequence lengths or offsets wrong")
 end)
 
+-- Serializer: wire format of record slices and nested tables ---------------------------------------------------------
+
+-- Single-key fixtures pin wire bytes without assuming any dictionary iteration order.
+local function int(n) return string.pack("<Bi4", 8, n) end
+local function str(s) return string.pack("<BI4", 3, #s) .. s end
+local function arr(n) return string.pack("<BI4", 6, n) end
+local function map(n) return string.pack("<BI4", 9, n) end
+local function records(n, key) return string.pack("<BI4B", 14, n, 1) .. str(key) end
+
+test("S19", "a record slice shares keys and tags each value independently", function()
+	local rows = {"skip", {v = false}, {v = -1}, {v = 0.5}, {v = "ab"}, {}}
+	local wire = records(4, "v") .. string.char(2, 0) .. int(-1) .. string.pack("<Bd", 1, 0.5) .. str("ab")
+	assert(buffer.tostring(Serializer.encode(rows, 2, 5)) == wire, "record bytes changed")
+	expectSame(Serializer.decode(buffer.fromstring(wire)), table.move(rows, 2, 5, 1, {}))
+end)
+
+test("S20", "nested records stay ordinary arrays of maps inside a record slice", function()
+	local rows = {{kids = {{a = 1}, {a = 2}}}}
+	local wire = records(1, "kids") .. arr(2) .. map(1) .. str("a") .. int(1) .. map(1) .. str("a") .. int(2)
+	assert(buffer.tostring(Serializer.encode(rows, 1, 1)) == wire, "nested record bytes changed")
+	expectSame(Serializer.decode(buffer.fromstring(wire)), rows)
+end)
+
+test("S21", "nested numeric arrays switch to packed doubles at nine elements", function()
+	local rows = {{n = {1, 2, 3, 4, 5, 6, 7, 8}}, {n = {1, 2, 3, 4, 5, 6, 7, 8, 9}}}
+	local wire = records(2, "n") .. arr(8)
+	for i = 1, 8 do wire ..= int(i) end
+	wire ..= string.pack("<BI4", 10, 9)
+	for i = 1, 9 do wire ..= string.pack("<d", i) end
+	assert(buffer.tostring(Serializer.encode(rows, 1, 2)) == wire, "numeric array bytes changed")
+	expectSame(Serializer.decode(buffer.fromstring(wire)), rows)
+end)
+
+test("S22", "sparse nested tables keep their indices and decode independently", function()
+	local child = {[1] = "a", [4] = "d"}
+	local rows = {{v = child}, {v = child}}
+	local got = Serializer.decode(Serializer.encode(rows, 1, 2))
+	expectSame(got, rows)
+	got[1].v[4] = "changed"
+	expectSame(got[2].v, child)
+end)
+
+test("S23", "rows of 255 keys use the record layout, 256 keys fall back to an array", function()
+	for _, keys in {255, 256} do
+		local row = {}
+		for i = 1, keys do row["k" .. i] = i end
+		local encoded = Serializer.encode({row, row}, 1, 2)
+		assert(buffer.readu8(encoded, 0) == (if keys == 255 then 14 else 6), keys .. " keys: wrong layout")
+		expectSame(Serializer.decode(encoded), {row, row}, keys .. " keys")
+	end
+end)
+
+test("S24", "scalar writes preserve the prefix when they cross the initial buffer boundary", function()
+	-- The array header and string header take five bytes each. Leave one byte too few for the last value.
+	for _, case in {{nil, string.char(7)}, {true, string.char(2, 1)}, {-5, int(-5)}, {0.25, string.pack("<Bd", 1, 0.25)}, {"abc", str("abc")}} do
+		local fresh = H.fresh()
+		local prefix = string.rep("x", 4096 - 10 - #case[2] + 1)
+		local encoded = fresh.encode({prefix, case[1]}, 1, 2)
+		assert(buffer.tostring(encoded) == arr(2) .. str(prefix) .. case[2], "wrong bytes after growth")
+	end
+end)
+
 -- TypeCodecs -------------------------------------------------------------------------------------------------------
 
 test("T01", "register rejects a codec without stride, encode or decode", function()

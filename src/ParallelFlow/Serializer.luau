@@ -141,35 +141,41 @@ end
 local function write(st, v, depth: number)
 	local t = type(v)
 
+	-- Scalars check space inline and keep buf/pos in locals: they are most of the values in records.
+	local pos = st.pos
 	if v == nil then
-		grow(st, 1)
-		buffer.writeu8(st.buf, st.pos, T_NIL)
-		st.pos += 1
+		if pos + 1 > st.size then grow(st, 1) end
+		buffer.writeu8(st.buf, pos, T_NIL)
+		st.pos = pos + 1
 	elseif t == "boolean" then
-		grow(st, 2)
-		buffer.writeu8(st.buf, st.pos, T_BOOL)
-		buffer.writeu8(st.buf, st.pos + 1, v and 1 or 0)
-		st.pos += 2
+		if pos + 2 > st.size then grow(st, 2) end
+		local buf = st.buf
+		buffer.writeu8(buf, pos, T_BOOL)
+		buffer.writeu8(buf, pos + 1, v and 1 or 0)
+		st.pos = pos + 2
 	elseif t == "number" then
 		-- -0 takes the float path: an int32 can't carry its sign.
 		if v == math.floor(v) and v >= -2147483648 and v <= 2147483647 and (v ~= 0 or 1 / v > 0) then
-			grow(st, 5)
-			buffer.writeu8(st.buf, st.pos, T_INT)
-			buffer.writei32(st.buf, st.pos + 1, v)
-			st.pos += 5
+			if pos + 5 > st.size then grow(st, 5) end
+			local buf = st.buf
+			buffer.writeu8(buf, pos, T_INT)
+			buffer.writei32(buf, pos + 1, v)
+			st.pos = pos + 5
 		else
-			grow(st, 9)
-			buffer.writeu8(st.buf, st.pos, T_NUM)
-			buffer.writef64(st.buf, st.pos + 1, v)
-			st.pos += 9
+			if pos + 9 > st.size then grow(st, 9) end
+			local buf = st.buf
+			buffer.writeu8(buf, pos, T_NUM)
+			buffer.writef64(buf, pos + 1, v)
+			st.pos = pos + 9
 		end
 	elseif t == "string" then
 		local len = #v
-		grow(st, 5 + len)
-		buffer.writeu8(st.buf, st.pos, T_STR)
-		buffer.writeu32(st.buf, st.pos + 1, len)
-		buffer.writestring(st.buf, st.pos + 5, v)
-		st.pos += 5 + len
+		if pos + 5 + len > st.size then grow(st, 5 + len) end
+		local buf = st.buf
+		buffer.writeu8(buf, pos, T_STR)
+		buffer.writeu32(buf, pos + 1, len)
+		buffer.writestring(buf, pos + 5, v)
+		st.pos = pos + 5 + len
 	elseif t == "table" then
 		depth += 1
 		local seen = nil

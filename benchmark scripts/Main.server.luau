@@ -1,3 +1,5 @@
+--!strict
+--!optimize 2
 local RS           = game:GetService("ReplicatedStorage")
 local ParallelFlow = require(RS:WaitForChild("ParallelFlow"))
 
@@ -21,29 +23,29 @@ local POOL_SIZES    = {1, 2, 3, 4, 6}
 local CROSSOVER_SIZES = {50, 100, 200, 500, 1000, 2000, 5000}
 
 -- Helper math functions
-local function avg(t)
+local function avg(t: {number})
     local s = 0
     for _, v in t do s += v end
     return s / #t
 end
 
-local function median(t)
+local function median(t: {number})
     local c = table.clone(t)
     table.sort(c)
     local n = #c
     return n % 2 == 0 and (c[n/2] + c[n/2 + 1]) / 2 or c[math.ceil(n/2)]
 end
 
-local function stddev(t, mean)
+local function stddev(t: {number}, mean: number)
     local s = 0
     for _, v in t do s += (v - mean) ^ 2 end
     return math.sqrt(s / #t)
 end
 
 -- Measures function execution time in milliseconds
-local function measure(fn)
-    for _ = 1, WARMUP do fn() task.wait() end
-    local times = table.create(RUNS)
+local function measure(fn: () -> ())
+    for _ = 1, WARMUP do fn(); task.wait() end
+    local times = table.create(RUNS) :: {number}
     for i = 1, RUNS do
         local t0 = os.clock()
         fn()
@@ -58,26 +60,29 @@ local function formatMs(value)
     return string.format("%7.2f", value)
 end
 
-local function printTableHeader(title)
+local function printTableHeader(title: string)
     print("\n" .. title)
     print(string.rep("-", #title))
     print(string.format("  %-28s | %8s | %8s | %8s | %8s", "Implementation", "Avg(ms)", "Med(ms)", "SD(ms)", "Ratio"))
     print(string.rep("-", 72))
 end
 
-local function printResultRow(label, mean, med, sd, ratio)
+local function printResultRow(label: string, mean: number, med: number, sd: number, ratio: number?)
     print(string.format("  %-28s | %8s | %8s | %8s | %8s", label, formatMs(mean), formatMs(med), formatMs(sd), ratio and string.format("%.2fx", ratio) or "-"))
 end
 
 -- Data Generators
-local function makeDataNumbers(size)
-    local d = table.create(size)
+type Nested = {x: number, y: number, z: number, values: {number}}
+type Payload = {x: number, y: number, data: {number}}
+
+local function makeDataNumbers(size: number)
+    local d = table.create(size) :: {number}
     for i = 1, size do d[i] = math.random() * 1000 end
     return d
 end
 
 local function makeDataVector3(size)
-    local d = table.create(size)
+    local d = table.create(size) :: {Vector3}
     for i = 1, size do
         d[i] = Vector3.new(math.random() * 100, math.random() * 100, math.random() * 100)
     end
@@ -85,7 +90,7 @@ local function makeDataVector3(size)
 end
 
 local function makeDataNestedTables(size)
-    local d = table.create(size)
+    local d = table.create(size) :: {Nested}
     for i = 1, size do
         d[i] = {
             x = math.random() * 1000,
@@ -98,32 +103,17 @@ local function makeDataNestedTables(size)
 end
 
 -- Heavy Compute Logic
-local function heavyComputeNumber(x: number): number
-    local acc = x
-    for _ = 1, 2000 do
-        acc = math.sin(acc) * math.cos(acc) + math.sqrt(math.abs(acc) + 1)
-    end
-    return acc
-end
+local heavyComputeNumber = require(heavyModule)
+local heavyComputeNestedTable = require(tableWorker)
+local heavyComputePayload = require(payloadModule)
 
+@native
 local function heavyComputeVector3(v: Vector3): Vector3
     local acc = v.X
     for _ = 1, 500 do
         acc = math.sin(acc) * math.cos(acc) + math.sqrt(math.abs(acc) + 1)
     end
     return Vector3.new(acc, acc, acc)
-end
-
-local function heavyComputeNestedTable(t: any): any
-    local sum = t.x + t.y + t.z
-    for j = 1, #t.values do
-        sum = sum + t.values[j] * 100
-    end
-    local acc = sum
-    for _ = 1, 1000 do
-        acc = math.sin(acc) * math.cos(acc) + math.sqrt(math.abs(acc) + 1)
-    end
-    return {result = acc, original = t}
 end
 
 -- Runner Implementations
@@ -145,7 +135,7 @@ local function runSequentialNestedTable(data)
     return out
 end
 
-local function runTaskSpawnGeneric(data, computeFn)
+local function runTaskSpawnGeneric<T, R>(data: {T}, computeFn: (T) -> R)
     local n       = #data
     local out     = table.create(n)
     local pending = n
@@ -172,28 +162,30 @@ local function runTaskSpawnGeneric(data, computeFn)
 end
 
 -- Consistency check function
-local function _verifyResults(expected, actual)
+local function _verifyResults(expected: {any}, actual: {any}): (boolean, number?)
     for i = 1, #expected do
         local exp, act = expected[i], actual[i]
         if type(exp) == "number" and type(act) == "number" then
             if math.abs((exp or 0) - (act or 0)) > 0.001 then return false, i end
         end
     end
-    return true
+    return true, nil
 end
 
 -- Initialize workers
-local pools = {}
+local pools: {[number]: ParallelFlow.WorkerPool} = {}
 for _, size in ipairs(POOL_SIZES) do
     pools[size] = ParallelFlow.createPool({ size = size })
 end
 
-local function runParallelFlow(pool, data)
+local function runParallelFlow(pool: ParallelFlow.WorkerPool, data: {any})
     return pool:map(data, heavyModule)
 end
 
 -- Standard Benchmark Scenarios
-local function benchmarkScenarioBaseline(scenarioName, dataGenerator, sequentialFn, spawnFn, dataType, customParallelFn)
+local function benchmarkScenarioBaseline<T>(scenarioName: string, dataGenerator: (number) -> {T},
+    sequentialFn: ({T}) -> {unknown}, spawnFn: ({T}) -> {unknown}, dataType: string,
+    customParallelFn: ((ParallelFlow.WorkerPool, {T}) -> {any})?)
     print("\n>> Scenario: " .. scenarioName .. " <<")
     
     for _, size in ipairs(DATASET_SIZES) do
@@ -227,7 +219,7 @@ local function benchmarkScenarioBaseline(scenarioName, dataGenerator, sequential
     end
 end
 
-local function benchmarkScenarioSimple(scenarioName, dataGenerator, sequentialFn, spawnFn, dataType)
+local function _benchmarkScenarioSimple(scenarioName: string, dataGenerator, sequentialFn, spawnFn, dataType)
     print("\n>> Scenario: " .. scenarioName .. " <<")
     print("ParallelFlow requires custom module for this data type, skipping for now.")
     
@@ -317,7 +309,7 @@ benchmarkScenarioBaseline("Vector3 Transform", makeDataVector3, runSequentialVec
 -- Nested table workloads
 benchmarkScenarioBaseline("Nested Table Processing", makeDataNestedTables, runSequentialNestedTable,
     function(data) return runTaskSpawnGeneric(data, heavyComputeNestedTable) end, "table", function(pool, data)
-        return pool:mapTables(data, tableWorker)
+        return (pool:mapTables(data, tableWorker))
     end)
 
 -- Performance limits analysis
@@ -329,25 +321,15 @@ analyzePoolScalingForClient()
 -- Scenario 6: Heavy Payload (SharedTable focus)
 do
     local function makeDataPayload(size)
-        local d = table.create(size)
+        local d = table.create(size) :: {Payload}
         for i = 1, size do
-            local inner = table.create(50)
+            local inner = table.create(50) :: {number}
             for j = 1, 50 do inner[j] = math.random() end
             d[i] = { x = math.random(), y = math.random(), data = inner }
         end
         return d
     end
     
-    local function heavyComputePayload(t)
-        local sum = t.x + t.y
-        for i = 1, #t.data do sum += t.data[i] end
-        local acc = sum
-        for _ = 1, 500 do
-            acc = math.sin(acc) * math.cos(acc) + math.sqrt(math.abs(acc) + 1)
-        end
-        return acc
-    end
-
     print("\n>> Scenario: Heavy Payload (SharedTable focus) <<")
     print("Showing performance gains using large nested tables with SharedTable benefits.")
     
@@ -375,25 +357,15 @@ end
 -- Scenario 7: Extreme Data Stress Test
 do
     local function makeDataExtreme(size)
-        local d = table.create(size)
+        local d = table.create(size) :: {Payload}
         for i = 1, size do
-            local inner = table.create(200)
+            local inner = table.create(200) :: {number}
             for j = 1, 200 do inner[j] = math.random() end
             d[i] = { x = math.random(), y = math.random(), data = inner }
         end
         return d
     end
     
-    local function heavyComputeExtreme(t)
-        local sum = t.x + t.y
-        for _, v in t.data do sum += v end
-        local acc = sum
-        for _ = 1, 2000 do
-            acc = math.sin(acc) * math.cos(acc) + math.sqrt(math.abs(acc) + 1)
-        end
-        return acc
-    end
-
     print("\n>> Scenario: Extreme Data Stress Test <<")
     print("Testing 5000 elements with massive payloads to stress concurrency limits.")
     
@@ -404,7 +376,7 @@ do
     
     local seqTimes = measure(function() 
         local out = table.create(#data)
-        for i, v in data do out[i] = heavyComputeExtreme(v) end
+        for i, v in data do out[i] = heavyComputePayload(v) end
     end)
     local seqMean = avg(seqTimes)
     printResultRow("sequential", seqMean, median(seqTimes), stddev(seqTimes, seqMean), 1)
@@ -487,8 +459,8 @@ end
 -- Scenario 10: Mixed Roblox Types (V13 Centralization)
 do
     local function makeDataMixed(size)
-        local d = table.create(size)
-        local types = {
+        local d = table.create(size) :: {unknown}
+        local types: {() -> unknown} = {
             function() return NumberRange.new(math.random(), math.random() + 1) end,
             function() return Region3.new(Vector3.new(0,0,0), Vector3.new(math.random(1,10), math.random(1,10), math.random(1,10))) end,
             function() return UDim2.new(math.random(), math.random(0,100), math.random(), math.random(0,100)) end,
@@ -582,7 +554,7 @@ local customPool = ParallelFlow.createPool({
     size = 2,
     timeout = 1,
     smallDatasetThreshold = 10,
-    onError = function(err)
+    onError = function(err: string)
         print("Pool error callback triggered: " .. err)
         errorCount += 1
     end

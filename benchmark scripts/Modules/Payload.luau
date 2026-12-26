@@ -1,4 +1,6 @@
-return function(t: any): number
+--!strict
+--!optimize 2
+return @native function(t: {x: number, y: number, data: {number}}): number
 	local sum = t.x + t.y
 	local data = t.data
 	for _, v in data do

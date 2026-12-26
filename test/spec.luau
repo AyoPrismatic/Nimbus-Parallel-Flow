@@ -1,8 +1,10 @@
+--!strict
+--!optimize 2
 -- Offline spec for the parts of the library that run outside Roblox: Serializer, TypeCodecs and PFTask.
 -- Pools, Actors and the Engine need Studio (see the README's testing notes).
 local H = require("./harness")
 local R = H.roblox
-local test, same, expectSame = H.test, H.same, H.expectSame
+local test, expectSame = H.test, H.expectSame
 
 local Serializer, TypeCodecs = H.fresh()
 local PFTask = H.load("PFTask.luau")
@@ -83,11 +85,11 @@ end)
 
 test("S11", "random nested values survive a round trip (2000 cases)", function()
 	local seed = 12345
-	local function rand(n)
+	local function rand(n: number)
 		seed = (seed * 1103515245 + 12345) % 2147483648
 		return seed % n
 	end
-	local function value(depth)
+	local function value(depth: number): any
 		local kind = rand(if depth > 3 then 5 else 7)
 		if kind == 0 then return rand(2) == 1
 		elseif kind == 1 then return rand(2000000) - 1000000
@@ -161,7 +163,7 @@ end)
 -- Serializer: Roblox types ------------------------------------------------------------------------------------------
 
 -- Values chosen to be exact in 32-bit floats, so equality is exact.
-local roblox = {
+local roblox: {[string]: any} = {
 	Vector2 = R.Vector2.new(1.5, -2.25),
 	Vector2int16 = R.Vector2int16.new(-300, 32000),
 	Vector3 = R.Vector3.new(1.5, -2.25, 1024),
@@ -214,7 +216,7 @@ end)
 test("R04", "a Region3 keeps its CFrame and Size", function()
 	local r = R.Region3.new(R.Vector3.new(-2, 0, 4), R.Vector3.new(6, 8, 12))
 	local got = H.roundTrip(Serializer, r)
-	assert(typeof(got) == "Region3" and got.CFrame == r.CFrame and got.Size == r.Size, "Region3 changed")
+	assert(typeof(got) == typeof(r) and got.CFrame == r.CFrame and got.Size == r.Size, "Region3 changed")
 end)
 
 test("R05", "PhysicalProperties keep their five values", function()
@@ -245,7 +247,7 @@ end)
 
 -- Single-key fixtures pin wire bytes without assuming any dictionary iteration order.
 local function int(n) return string.pack("<Bi4", 8, n) end
-local function str(s) return string.pack("<BI4", 3, #s) .. s end
+local function str(s: string) return string.pack("<BI4", 3, #s) .. s end
 local function arr(n) return string.pack("<BI4", 6, n) end
 local function map(n) return string.pack("<BI4", 9, n) end
 local function records(n, key) return string.pack("<BI4B", 14, n, 1) .. str(key) end
@@ -297,9 +299,27 @@ test("S24", "scalar writes preserve the prefix when they cross the initial buffe
 	-- The array header and string header take five bytes each. Leave one byte too few for the last value.
 	for _, case in {{nil, string.char(7)}, {true, string.char(2, 1)}, {-5, int(-5)}, {0.25, string.pack("<Bd", 1, 0.25)}, {"abc", str("abc")}} do
 		local fresh = H.fresh()
-		local prefix = string.rep("x", 4096 - 10 - #case[2] + 1)
+		local suffix = case[2] :: string
+		local prefix = string.rep("x", 4096 - 10 - #suffix + 1)
 		local encoded = fresh.encode({prefix, case[1]}, 1, 2)
-		assert(buffer.tostring(encoded) == arr(2) .. str(prefix) .. case[2], "wrong bytes after growth")
+		assert(buffer.tostring(encoded) == arr(2) .. str(prefix) .. suffix, "wrong bytes after growth")
+	end
+end)
+
+test("R08", "Faces use the original bit order for all 64 combinations", function()
+	local normal = R.Enum.NormalId
+	local order = {normal.Top, normal.Bottom, normal.Left, normal.Right, normal.Front, normal.Back}
+	local codec = TypeCodecs.get("Faces")
+	local b = buffer.create(1)
+	for bits = 0, 63 do
+		buffer.writeu8(b, 0, bits)
+		local decoded = codec.decode(b, 0)
+		for i, face in order do
+			local expected = bit32.btest(bits, 2 ^ (i - 1))
+			assert(decoded[face.Name] == expected, "wrong " .. face.Name .. " in mask " .. bits)
+		end
+		codec.encode(b, 0, decoded)
+		assert(buffer.readu8(b, 0) == bits)
 	end
 end)
 
@@ -352,7 +372,7 @@ test("T05", "a type registered after load travels by name and round-trips, also 
 	C.register("Font", fontCodec())
 	local f = R.Font.new("rbxasset://fonts/families/SourceSansPro.json", R.Enum.FontWeight.Bold)
 	local got = S.decode(S.encode({f, "after"}))
-	assert(typeof(got[1]) == "Font" and got[1].Weight == R.Enum.FontWeight.Bold and got[2] == "after", H.show(got))
+	assert(typeof(got[1]) == typeof(f) and got[1].Weight == R.Enum.FontWeight.Bold and got[2] == "after", H.show(got))
 end)
 
 test("T06", "a VM without that codec decodes the value as nil, warns, and keeps reading", function()

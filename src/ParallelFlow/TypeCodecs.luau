@@ -1,20 +1,19 @@
 --!strict
+--!optimize 2
 local TypeCodecs = {}
 
-local registry: {[string]: {
+type Codec = {
 	stride: number,
 	encode: (buf: buffer, offset: number, value: any) -> (),
-	decode: (buf: buffer, offset: number) -> any,
-}} = {}
+	decode: (buf: buffer, offset: number) -> (any, number?),
+	size: ((value: any) -> number)?,
+}
+
+local registry: {[string]: Codec} = {}
 
 -- A codec with stride 0 is variable length: it also needs size(value) -> bytes, and its decode returns
 -- (value, bytesRead).
-function TypeCodecs.register(name: string, codec: {
-	stride: number,
-	encode: (buf: buffer, offset: number, value: any) -> (),
-	decode: (buf: buffer, offset: number) -> any,
-	size: ((value: any) -> number)?,
-})
+function TypeCodecs.register(name: string, codec: Codec)
 	if not (codec.stride and codec.encode and codec.decode) then 
 		error("missing codec parts for: " .. name)
 	end
@@ -353,6 +352,8 @@ TypeCodecs.register("Axes", {
 	end,
 })
 
+-- Index 1 is the low bit. Keep the wire order independent of the enum values.
+local faceOrder = {Enum.NormalId.Top, Enum.NormalId.Bottom, Enum.NormalId.Left, Enum.NormalId.Right, Enum.NormalId.Front, Enum.NormalId.Back}
 TypeCodecs.register("Faces", {
 	stride = 1,
 	encode = function(buf, offset, f: Faces)
@@ -368,10 +369,9 @@ TypeCodecs.register("Faces", {
 	decode = function(buf, offset): Faces
 		local bits = buffer.readu8(buf, offset)
 		local faces = {}
-		local map = {{1, Enum.NormalId.Top}, {2, Enum.NormalId.Bottom}, {4, Enum.NormalId.Left}, {8, Enum.NormalId.Right}, {16, Enum.NormalId.Front}, {32, Enum.NormalId.Back}}
-		for _, entry in map do
-			if math.floor(bits / entry[1]) % 2 >= 1 then
-				table.insert(faces, entry[2])
+		for i, face in faceOrder do
+			if bit32.btest(bits, bit32.lshift(1, i - 1)) then
+				table.insert(faces, face)
 			end
 		end
 		return Faces.new(table.unpack(faces))
@@ -475,7 +475,7 @@ TypeCodecs.register("ColorSequence", {
 	end,
 	decode = function(buf, offset): (ColorSequence, number)
 		local count = buffer.readu8(buf, offset)
-		local kps = table.create(count)
+		local kps = table.create(count) :: {ColorSequenceKeypoint}
 		for i = 1, count do
 			local o = offset + 1 + (i-1) * 16
 			kps[i] = ColorSequenceKeypoint.new(buffer.readf32(buf, o), Color3.new(buffer.readf32(buf, o + 4), buffer.readf32(buf, o + 8), buffer.readf32(buf, o + 12)))
@@ -501,7 +501,7 @@ TypeCodecs.register("NumberSequence", {
 	end,
 	decode = function(buf, offset): (NumberSequence, number)
 		local count = buffer.readu8(buf, offset)
-		local kps = table.create(count)
+		local kps = table.create(count) :: {NumberSequenceKeypoint}
 		for i = 1, count do
 			local o = offset + 1 + (i-1) * 12
 			kps[i] = NumberSequenceKeypoint.new(buffer.readf32(buf, o), buffer.readf32(buf, o + 4), buffer.readf32(buf, o + 8))
@@ -581,7 +581,7 @@ TypeCodecs.register("PathWaypoint", {
 		local len = buffer.readu16(buf, offset + 13)
 		return PathWaypoint.new(
 			Vector3.new(buffer.readf32(buf, offset), buffer.readf32(buf, offset + 4), buffer.readf32(buf, offset + 8)),
-			Enum.PathWaypointAction:FromValue(buffer.readu8(buf, offset + 12)),
+			assert(Enum.PathWaypointAction:FromValue(buffer.readu8(buf, offset + 12))),
 			buffer.readstring(buf, offset + 15, len)
 		), 15 + len
 	end,

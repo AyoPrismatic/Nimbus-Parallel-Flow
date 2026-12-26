@@ -1,25 +1,29 @@
-return function(v)
-	local t = typeof(v)
-	if t == "NumberRange" then
+--!strict
+--!optimize 2
+return @native function(v: unknown): number
+	if typeof(v) == "NumberRange" then
 		local acc = 0
+		local low, span = v.Min, v.Max - v.Min
 		for i = 1, 500 do
-			acc += math.sin(v.Min + (v.Max - v.Min) * (i/500))
+			acc += math.sin(low + span * (i/500))
 		end
 		return acc
-	elseif t == "Region3" then
+	elseif typeof(v) == "Region3" then
 		local acc = 0
 		local size = v.Size
+		local length = math.sqrt(size.X^2 + size.Y^2 + size.Z^2)
 		for i = 1, 300 do
-			acc += math.sqrt(size.X^2 + size.Y^2 + size.Z^2) * math.sin(i)
+			acc += length * math.sin(i)
 		end
 		return acc
-	elseif t == "UDim2" then
+	elseif typeof(v) == "UDim2" then
 		local acc = 0
+		local x, y = v.X.Scale, v.Y.Offset
 		for i = 1, 500 do
-			acc += math.tan(v.X.Scale * i) + math.atan(v.Y.Offset * i)
+			acc += math.tan(x * i) + math.atan(y * i)
 		end
 		return acc
-	elseif t == "Color3" then
+	elseif typeof(v) == "Color3" then
 		local r, g, b = v.R, v.G, v.B
 		for i = 1, 1000 do
 			r = math.sin(r * i) 
@@ -27,27 +31,30 @@ return function(v)
 			b = math.tan(b * i)
 		end
 		return r + g + b
-	elseif t == "Rect" then
+	elseif typeof(v) == "Rect" then
 		local acc = 0
+		local width, height = v.Width, v.Height
 		for i = 1, 500 do
-			acc += (v.Width * i) % 7 + (v.Height * i) % 11
+			acc += (width * i) % 7 + (height * i) % 11
 		end
 		return acc
-	elseif t == "Ray" then
+	elseif typeof(v) == "Ray" then
 		local acc = 0
+		local dot = v.Direction.Unit:Dot(v.Origin.Unit)
 		for i = 1, 500 do
-			acc += v.Direction.Unit:Dot(v.Origin.Unit) * math.sin(i)
+			acc += dot * math.sin(i)
 		end
 		return acc
-	elseif t == "ColorSequence" then
+	elseif typeof(v) == "ColorSequence" then
 		local acc = 0
 		for _, kp in v.Keypoints do
+			local r, time = kp.Value.R, kp.Time
 			for i = 1, 100 do
-				acc += kp.Value.R * i + kp.Time
+				acc += r * i + time
 			end
 		end
 		return acc
-	elseif t == "DateTime" then
+	elseif typeof(v) == "DateTime" then
 		local ts = v.UnixTimestampMillis
 		for i = 1, 1000 do
 			ts = (ts * 1103515245 + 12345) % 2^31

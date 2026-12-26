@@ -1,8 +1,18 @@
 --!strict
+--!optimize 2
 local Serializer = require(script.Serializer)
 local PFTask = require(script.PFTask)
 
-local DEFAULT_CONFIG = {
+type Config = {
+	[string]: unknown,
+	size: number?, timeout: number?, smallDatasetThreshold: number?,
+	sharedTableThreshold: number?, nestedDataThreshold: number?, maxFrameMs: number?,
+	loadBalanceFactor: number?, adaptive: boolean?, seedRoundTripMs: number?,
+	calibrationSamples: number?, errorMode: string?, maxChunkSize: number?,
+	runner: BaseScript?, container: Instance?, onError: ((string) -> ())?,
+}
+
+local DEFAULT_CONFIG: Config = {
 	size = 4,
 	timeout = 10,
 	smallDatasetThreshold = 50,
@@ -20,8 +30,40 @@ local Flow = {}
 local Pool = {}
 Pool.__index = Pool
 
+type Errors = {{index: number, message: string}}
+type Entry = {mod: ModuleScript, arg: any, future: PFTask.Future}
+type Waiter = {thread: thread, done: boolean, timer: thread?}
+type Warmup = {
+	threads: {thread}, remaining: number, ok: boolean, done: boolean,
+	ack: (boolean) -> (), complete: (boolean) -> (),
+}
+type Settle = (boolean, any, Errors?, boolean?, boolean?) -> ()
+type Job = {
+	idx: number, kind: string, count: number, settled: boolean, sent: number,
+	timer: thread?, onSettle: Settle,
+}
+type Stats = {
+	dispatched: number, completed: number, failed: number, timedOut: number, replaced: number,
+	samples: number, avgRoundTripMs: number, latencyFloorMs: number,
+	perWorker: {number}, lastRunMs: {number},
+}
+type PoolState = {
+	workers: {Actor}, free: {number}, busy: {[number]: Job?}, index: {[Actor]: number?},
+	ready: {[number]: boolean?}, readyCount: number, onAllReady: (() -> ())?,
+	waiters: {[number]: Waiter?}, waitHead: number, waitTail: number,
+	size: number, timeout: number, event: BindableEvent, runner: BaseScript,
+	container: Instance, ownedContainer: Folder?, dead: boolean, config: Config,
+	warmed: {[ModuleScript]: boolean}, warmups: {[ModuleScript]: Warmup?},
+	stats: Stats, cost: {[ModuleScript]: {w: number, n: number}},
+	pending: {Entry}, flushScheduled: boolean,
+}
+export type WorkerPool = typeof(setmetatable({} :: PoolState, Pool))
+
+-- Worker modules are selected by the caller at runtime.
+local requireKernel: (ModuleScript) -> (any) -> any = require
+
 -- onError is the user's code: it must not be able to break the pool's bookkeeping.
-local function reportError(p: any, message: string)
+local function reportError(p: PoolState, message: string)
 	local onError = p.config.onError
 	if onError then
 		local ok, err = pcall(onError, message)
@@ -34,7 +76,7 @@ local function failureList(message: string)
 end
 
 -- helper to create actors; a worker joins the free list only once its runner says it is ready
-local function spawnActor(p: any, index: number): Actor
+local function spawnActor(p: PoolState, index: number): Actor
 	local actor = Instance.new("Actor")
 	actor.Name = "PF_" .. index
 	p.runner:Clone().Parent = actor
@@ -56,7 +98,7 @@ local function spawnActor(p: any, index: number): Actor
 end
 
 -- Hand a free worker to the oldest live waiter, or put it back in the free list.
-local function releaseWorker(p: any, idx: number)
+local function releaseWorker(p: PoolState, idx: number)
 	if p.dead then return end
 	while p.waitHead <= p.waitTail do
 		local entry = p.waiters[p.waitHead]
@@ -73,7 +115,7 @@ local function releaseWorker(p: any, idx: number)
 end
 
 -- Take a free worker, or wait for one for at most `timeout` seconds. Nil means none came or the pool died.
-local function getWorker(p: any, timeout: number): number?
+local function getWorker(p: PoolState, timeout: number): number?
 	if p.dead then return nil end
 	local free = p.free
 	local idx = free[#free]
@@ -93,18 +135,27 @@ local function getWorker(p: any, timeout: number): number?
 	return coroutine.yield()
 end
 
-local replaceWorker: (any, number) -> ()
-
 -- A job owns its worker from the send until it settles. The reply, the timeout and destroy() can each settle
 -- it; only the first one counts.
-local function settleJob(job: any, ok: boolean, payload: any, errs: any, raw: boolean?, replied: boolean?)
+local function settleJob(job: Job, ok: boolean, payload: any, errs: Errors?, raw: boolean?, replied: boolean?)
 	if job.settled then return end
 	job.settled = true
 	if job.timer then pcall(task.cancel, job.timer) end
 	job.onSettle(ok, payload, errs, raw, replied)
 end
 
-local function startJob(p: any, idx: number, kind: string, count: number, onSettle: any)
+local function replaceWorker(p: PoolState, idx: number)
+	local old = p.workers[idx]
+	if old then
+		p.index[old] = nil
+		pcall(old.Destroy, old)
+	end
+	p.ready[idx] = nil
+	p.stats.replaced += 1
+	if not p.dead then spawnActor(p, idx) end
+end
+
+local function startJob(p: PoolState, idx: number, kind: string, count: number, onSettle: Settle)
 	local job = { idx = idx, kind = kind, count = count, settled = false, sent = os.clock(), onSettle = onSettle, timer = nil :: thread? }
 	p.busy[idx] = job
 	job.timer = task.delay(p.timeout, function()
@@ -121,7 +172,7 @@ local function startJob(p: any, idx: number, kind: string, count: number, onSett
 end
 
 -- Send `kind` to the job's worker; an Actor that can't take messages any more is replaced at once.
-local function send(p: any, job: any, ...)
+local function send(p: PoolState, job: Job, ...)
 	local actor = p.workers[job.idx]
 	local ok, err = pcall(actor.SendMessage, actor, ...)
 	if not ok then
@@ -131,29 +182,20 @@ local function send(p: any, job: any, ...)
 	end
 end
 
-replaceWorker = function(p: any, idx: number)
-	local old = p.workers[idx]
-	if old then
-		p.index[old] = nil
-		pcall(old.Destroy, old)
-	end
-	p.ready[idx] = nil
-	p.stats.replaced += 1
-	if not p.dead then spawnActor(p, idx) end
-end
-
--- Waits for `job` to settle (unless it already has); returns its outcome table.
-local function await(job: any, outcome: any)
+-- Wait for the job to settle unless the reply already arrived.
+local function await(outcome: {read done: boolean, thread: thread?})
 	if not outcome.done then
 		outcome.thread = coroutine.running()
 		coroutine.yield()
 	end
-	return outcome
 end
 
 local function newOutcome()
-	local outcome = { done = false, thread = nil :: thread? }
-	outcome.settle = function(ok, payload, errs, raw, replied)
+	local outcome = {
+		done = false, thread = nil :: thread?, ok = false, payload = nil :: any,
+		errs = nil :: Errors?, raw = nil :: boolean?, replied = nil :: boolean?,
+	}
+	outcome.settle = function(ok: boolean, payload: any, errs: Errors?, raw: boolean?, replied: boolean?)
 		outcome.ok, outcome.payload, outcome.errs, outcome.raw, outcome.replied = ok, payload, errs, raw, replied
 		outcome.done = true
 		local thread = outcome.thread
@@ -162,7 +204,7 @@ local function newOutcome()
 	return outcome
 end
 
-local function recordRoundTrip(stats: any, job: any)
+local function recordRoundTrip(stats: Stats, job: Job)
 	local rt = (os.clock() - job.sent) * 1000
 	if stats.samples == 0 then
 		stats.avgRoundTripMs = rt
@@ -173,7 +215,7 @@ local function recordRoundTrip(stats: any, job: any)
 end
 
 -- internal worker job runner
-local function runJob(p: any, kind: string, mod: ModuleScript, parentTask: any?, ...): (boolean, any, any)
+local function runJob(p: PoolState, kind: string, mod: ModuleScript, parentTask: PFTask.Future?, ...): (boolean, any, Errors?)
 	if parentTask and parentTask:IsCancelled() then return false, nil end
 	local idx = getWorker(p, p.timeout)
 	if not idx then return false, nil end
@@ -190,7 +232,7 @@ local function runJob(p: any, kind: string, mod: ModuleScript, parentTask: any?,
 	local outcome = newOutcome()
 	local job = startJob(p, idx, kind, 1, outcome.settle)
 	send(p, job, kind, mod, ...)
-	await(job, outcome)
+	await(outcome)
 
 	if outcome.replied then recordRoundTrip(stats, job) end
 	local ok, errs = outcome.ok, outcome.errs
@@ -215,7 +257,7 @@ local function runJob(p: any, kind: string, mod: ModuleScript, parentTask: any?,
 	return ok, decoded, errs
 end
 
-function Flow.createPool(config)
+function Flow.createPool(config: Config?): WorkerPool
 	local cfg = table.clone(DEFAULT_CONFIG)
 	if config then
 		for k, v in config do cfg[k] = v end
@@ -241,13 +283,12 @@ function Flow.createPool(config)
 			ownedContainer.Parent = game:GetService("ServerScriptService")
 			container = ownedContainer
 		end
-		container = container or script.Engine
 	end
 
 	local event = Instance.new("BindableEvent")
-	local p = setmetatable({}, Pool) :: any
-	p.workers = table.create(size)
-	p.free = table.create(size)
+	local p = setmetatable({} :: PoolState, Pool)
+	p.workers = table.create(size) :: {Actor}
+	p.free = table.create(size) :: {number}
 	p.busy = {} -- worker index -> the job it is running
 	p.index = {} -- Actor -> worker index; replaced Actors drop out, so their late replies are ignored
 	p.ready = {}
@@ -259,7 +300,7 @@ function Flow.createPool(config)
 	p.timeout = cfg.timeout or 10
 	p.event = event
 	p.runner = runner
-	p.container = container
+	p.container = container or script.Engine
 	p.ownedContainer = ownedContainer
 	p.dead = false
 	p.config = cfg
@@ -333,7 +374,7 @@ function Flow.createPool(config)
 	return p
 end
 
-function Pool:dispatch(mod: ModuleScript, data: any, parentTask: any?): any?
+function Pool.dispatch(self: WorkerPool, mod: ModuleScript, data: any, parentTask: PFTask.Future?): any?
 	if typeof(mod) ~= "Instance" or not mod:IsA("ModuleScript") then
 		error("dispatch needs a modulescript", 2)
 	end
@@ -354,7 +395,7 @@ end
 
 -- submit() + transparent coalescing
 
-local function failFuture(stats: any, future: any, message: string)
+local function failFuture(stats: Stats, future: any, message: string)
 	if future:IsCancelled() or future:IsCompleted() then return end
 	stats.failed += 1
 	future.errors = { { index = 0, message = message } }
@@ -363,11 +404,11 @@ end
 
 -- Run one batch of buffered jobs (start..finish of `batch`) in a single
 -- round-trip and resolve each job's future with its result.
-function Pool:_runBatch(batch: {any}, start: number, finish: number)
+function Pool._runBatch(self: WorkerPool, batch: {Entry}, start: number, finish: number)
 	local stats = self.stats
 
 	-- Jobs cancelled before they are sent are dropped, not run.
-	local jobs = table.create(finish - start + 1)
+	local jobs = table.create(finish - start + 1) :: {Entry}
 	for i = start, finish do
 		local entry = batch[i]
 		if not entry.future:IsCancelled() then jobs[#jobs + 1] = entry end
@@ -409,10 +450,10 @@ function Pool:_runBatch(batch: {any}, start: number, finish: number)
 	local outcome = newOutcome()
 	local job = startJob(self, idx, "pf_batch", count, outcome.settle)
 	send(self, job, "pf_batch", mods, payload, count, raw)
-	await(job, outcome)
+	await(outcome)
 	if outcome.replied then recordRoundTrip(stats, job) end
 
-	local results = nil
+	local results: {any}? = nil
 	local failure = "worker failed"
 	if outcome.payload ~= nil then
 		if outcome.raw then
@@ -448,7 +489,7 @@ function Pool:_runBatch(batch: {any}, start: number, finish: number)
 end
 
 -- drain per-frame buffer
-function Pool:_flush()
+function Pool._flush(self: WorkerPool)
 	self.flushScheduled = false
 	if self.dead then return end
 
@@ -478,7 +519,7 @@ function Pool:_flush()
 end
 
 -- queue one job (returns Future immediately)
-function Pool:submit(mod: ModuleScript, arg: any): any
+function Pool.submit(self: WorkerPool, mod: ModuleScript, arg: any): PFTask.Future
 	if self.dead then error("pool is destroyed", 2) end
 	if typeof(mod) ~= "Instance" or not mod:IsA("ModuleScript") then
 		error("submit needs a modulescript", 2)
@@ -495,7 +536,7 @@ function Pool:submit(mod: ModuleScript, arg: any): any
 end
 
 -- await list of futures
-function Pool:awaitAll(futures: {any}): {any}
+function Pool.awaitAll(self: WorkerPool, futures: {any}): {any}
 	local results = table.create(#futures)
 	for i, f in futures do
 		results[i] = f:Await()
@@ -505,11 +546,11 @@ end
 
 -- Learn the per-element cost by running the first few elements here. Their results are returned, so the
 -- caller doesn't run those elements again.
-function Pool:_perElemCost(mod: ModuleScript, data: {any}, n: number): (number, any)
+function Pool._perElemCost(self: WorkerPool, mod: ModuleScript, data: {any}, n: number): (number, any)
 	local rec = self.cost[mod]
 	if rec then return rec.w, nil end
 
-	local fn = require(mod)
+	local fn = requireKernel(mod)
 	local k = math.min(n, self.config.calibrationSamples or 16)
 	if k < 1 then return 0, nil end
 
@@ -531,7 +572,7 @@ function Pool:_perElemCost(mod: ModuleScript, data: {any}, n: number): (number, 
 end
 
 -- measure the pure round-trip floor L with a ping that runs no kernel
-function Pool:_calibrateLatency()
+function Pool._calibrateLatency(self: WorkerPool)
 	if self.dead then return end
 	local idx = getWorker(self, self.timeout)
 	if not idx then return end
@@ -540,14 +581,14 @@ function Pool:_calibrateLatency()
 	local outcome = newOutcome()
 	local job = startJob(self, idx, "pf_ping", 1, outcome.settle)
 	send(self, job, "pf_ping")
-	await(job, outcome)
+	await(outcome)
 
 	local rt = if outcome.replied then (os.clock() - job.sent) * 1000 else (self.config.seedRoundTripMs or 7)
 	self.stats.latencyFloorMs = math.max(rt, 0.1)
 end
 
 -- decide sequential vs parallel via cost; also returns the calibration sample, if one was taken
-function Pool:_shouldRunSequential(mod: ModuleScript, data: {any}, n: number): (boolean, any)
+function Pool._shouldRunSequential(self: WorkerPool, mod: ModuleScript, data: {any}, n: number): (boolean, any)
 	local w, sample = self:_perElemCost(mod, data, n)
 	local P = #self.workers
 
@@ -565,7 +606,7 @@ function Pool:_shouldRunSequential(mod: ModuleScript, data: {any}, n: number): (
 end
 
 -- surface task errors
-function Pool:_reportErrors(label: string, errors: any)
+function Pool._reportErrors(self: WorkerPool, label: string, errors: any)
 	if not errors then return end
 	reportError(self, string.format("%s: %d element(s) failed; first @ index %d: %s",
 		label, #errors, errors[1].index, errors[1].message))
@@ -577,12 +618,12 @@ end
 
 -- Runs `chunk(start, finish)` for each range on its own thread and waits for all of them. A chunk that
 -- throws still counts as finished, so the caller always returns.
-local function runChunks(self: any, first: number, n: number, chunkSize: number, parentTask: any?, chunk: (number, number) -> ())
+local function runChunks(self: PoolState, first: number, n: number, chunkSize: number, parentTask: PFTask.Future?, chunk: (number, number) -> ())
 	local pending = 0
 	local thread = coroutine.running()
 	local loopFinished = false
 	local frameStart = os.clock()
-	local budget = self.config.maxFrameMs / 1000
+	local budget = (self.config.maxFrameMs or 6) / 1000
 
 	for start = first, n, chunkSize do
 		if parentTask and parentTask:IsCancelled() then break end
@@ -609,7 +650,7 @@ local function runChunks(self: any, first: number, n: number, chunkSize: number,
 end
 
 -- worker errors carry chunk-local indexes; index 0 means the whole chunk failed
-local function mergeErrors(into: any, errs: any, start: number)
+local function mergeErrors(into: Errors?, errs: Errors?, start: number): Errors?
 	if not errs then return into end
 	for _, e in errs do
 		if e.index > 0 then
@@ -620,7 +661,7 @@ local function mergeErrors(into: any, errs: any, start: number)
 	return into
 end
 
-function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
+function Pool.map(self: WorkerPool, data: {any}, mod: ModuleScript, parentTask: PFTask.Future?): ({any}, ...Errors?)
 	if typeof(mod) ~= "Instance" or not mod:IsA("ModuleScript") then
 		error("map needs a modulescript", 2)
 	end
@@ -630,8 +671,8 @@ function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 
 	if not self.warmed[mod] then self:prewarm(mod) end
 
-	local results = table.create(n)
-	local mapErrors = nil
+	local results = table.create(n) :: {any}
+	local mapErrors: Errors? = nil
 	local first = 1
 
 	-- decide sequential vs parallel: cost model (adaptive) or static threshold
@@ -649,14 +690,15 @@ function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 	end
 
 	if runSequential then
-		local fn = require(mod)
+		local fn = requireKernel(mod)
 		for i = first, n do
 			local ok, r = pcall(fn, data[i])
 			if ok then
 				results[i] = r
 			else
-				mapErrors = mapErrors or {}
-				mapErrors[#mapErrors + 1] = { index = i, message = tostring(r) }
+				local errors: Errors = mapErrors or {}
+				errors[#errors + 1] = { index = i, message = tostring(r) }
+				mapErrors = errors
 			end
 		end
 		self:_reportErrors("map", mapErrors)
@@ -726,46 +768,8 @@ function Pool:map(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 	return results, mapErrors
 end
 
-function Pool:mapAsync(data: {any}, mod: ModuleScript): any
-	local t = PFTask.new()
-	task.spawn(function()
-		-- pcall so "strict" errorMode rejects the future instead of leaking a thread error
-		local pok, res, errs = pcall(function() return self:map(data, mod, t) end)
-		if pok then
-			t.errors = errs
-			t:_finish(res, true)
-		else
-			t.errors = { { index = 0, message = tostring(res) } }
-			t:_finish(nil, false)
-		end
-	end)
-	return t
-end
-
-function Pool:Map(data: any, mod: ModuleScript, parentTask: any?): any
-	if typeof(data) == "buffer" then
-		return self:mapBuffer(data, 8, mod, parentTask) -- default stride 8
-	elseif type(data) == "table" then
-		if typeof(data[1]) == "Vector3" then
-			return self:mapVector3(data, mod, parentTask)
-		else
-			return self:map(data, mod, parentTask)
-		end
-	end
-	error("Unsupported data type for Map", 2)
-end
-
-function Pool:filter(data: {any}, mod: ModuleScript, parentTask: any?): {any}
-	local mask = self:map(data, mod, parentTask)
-	local out = {}
-	for i, v in data do
-		if mask[i] then table.insert(out, v) end
-	end
-	return out
-end
-
 -- Runs `work` for an async wrapper; an error rejects the future instead of leaving it pending.
-local function settleAsync(t: any, work: () -> (any, any))
+local function settleAsync(t: PFTask.Future, work: () -> (any, Errors?))
 	task.spawn(function()
 		local pok, res, errs = pcall(work)
 		if pok then
@@ -779,12 +783,39 @@ local function settleAsync(t: any, work: () -> (any, any))
 	return t
 end
 
-function Pool:FilterAsync(data: {any}, mod: ModuleScript): any
+function Pool.mapAsync(self: WorkerPool, data: {any}, mod: ModuleScript): PFTask.Future
+	local t = PFTask.new()
+	return settleAsync(t, function() return self:map(data, mod, t) end)
+end
+
+function Pool.Map(self: WorkerPool, data: any, mod: ModuleScript, parentTask: PFTask.Future?): any
+	if typeof(data) == "buffer" then
+		return self:mapBuffer(data, 8, mod, parentTask) -- default stride 8
+	elseif type(data) == "table" then
+		if typeof(data[1]) == "Vector3" then
+			return self:mapVector3(data, mod, parentTask)
+		else
+			return self:map(data, mod, parentTask)
+		end
+	end
+	error("Unsupported data type for Map", 2)
+end
+
+function Pool.filter(self: WorkerPool, data: {any}, mod: ModuleScript, parentTask: PFTask.Future?): {any}
+	local mask = self:map(data, mod, parentTask)
+	local out = {}
+	for i, v in data do
+		if mask[i] then table.insert(out, v) end
+	end
+	return out
+end
+
+function Pool.FilterAsync(self: WorkerPool, data: {any}, mod: ModuleScript): PFTask.Future
 	local t = PFTask.new()
 	return settleAsync(t, function() return self:filter(data, mod, t) end)
 end
 
-function Pool:Pipeline(data: any, steps: {ModuleScript}, parentTask: any?): any
+function Pool.Pipeline(self: WorkerPool, data: any, steps: {ModuleScript}, parentTask: PFTask.Future?): any
 	local current = data
 	for _, mod in steps do
 		if parentTask and parentTask:IsCancelled() then break end
@@ -793,12 +824,12 @@ function Pool:Pipeline(data: any, steps: {ModuleScript}, parentTask: any?): any
 	return current
 end
 
-function Pool:PipelineAsync(data: any, steps: {ModuleScript}): any
+function Pool.PipelineAsync(self: WorkerPool, data: any, steps: {ModuleScript}): PFTask.Future
 	local t = PFTask.new()
 	return settleAsync(t, function() return self:Pipeline(data, steps, t) end)
 end
 
-function Pool:mapTables(data: {any}, mod: ModuleScript, parentTask: any?): {any}
+function Pool.mapTables(self: WorkerPool, data: {any}, mod: ModuleScript, parentTask: PFTask.Future?): ({any}, ...Errors?)
 	if typeof(mod) ~= "Instance" or not mod:IsA("ModuleScript") then
 		error("mapTables needs a modulescript", 2)
 	end
@@ -814,8 +845,8 @@ function Pool:mapTables(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local results = table.create(n)
-	local mapErrors = nil
+	local results = table.create(n) :: {any}
+	local mapErrors: Errors? = nil
 	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
 		local ok, res, errs = runJob(self, "pf_map", mod, parentTask, Serializer.encode(data, start, finish))
 		if res then
@@ -830,12 +861,26 @@ function Pool:mapTables(data: {any}, mod: ModuleScript, parentTask: any?): {any}
 	return results, mapErrors
 end
 
-function Pool:mapTablesAsync(data: {any}, mod: ModuleScript): any
+function Pool.mapTablesAsync(self: WorkerPool, data: {any}, mod: ModuleScript): PFTask.Future
 	local t = PFTask.new()
 	return settleAsync(t, function() return self:mapTables(data, mod, t) end)
 end
 
-function Pool:mapVector3(data: {Vector3}, mod: ModuleScript, parentTask: any?): {any}
+-- Only compile the numeric loop. Scheduling and waiting for a worker stay in Luau.
+@native
+local function packVector3Chunk(data: {Vector3}, start: number, finish: number): buffer
+	local chunk = buffer.create((finish - start + 1) * 12)
+	for i = start, finish do
+		local v: Vector3 = data[i]
+		local off = (i - start) * 12
+		buffer.writef32(chunk, off,     v.X)
+		buffer.writef32(chunk, off + 4, v.Y)
+		buffer.writef32(chunk, off + 8, v.Z)
+	end
+	return chunk
+end
+
+function Pool.mapVector3(self: WorkerPool, data: {Vector3}, mod: ModuleScript, parentTask: PFTask.Future?): {any}
 	if typeof(mod) ~= "Instance" or not mod:IsA("ModuleScript") then
 		error("mapVector3 needs a modulescript", 2)
 	end
@@ -850,16 +895,9 @@ function Pool:mapVector3(data: {Vector3}, mod: ModuleScript, parentTask: any?): 
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local results = table.create(n)
+	local results = table.create(n) :: {any}
 	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
-		local chunk = buffer.create((finish - start + 1) * 12)
-		for i = start, finish do
-			local v = data[i]
-			local off = (i - start) * 12
-			buffer.writef32(chunk, off,     v.X)
-			buffer.writef32(chunk, off + 4, v.Y)
-			buffer.writef32(chunk, off + 8, v.Z)
-		end
+		local chunk = packVector3Chunk(data, start, finish)
 
 		local ok, res = runJob(self, "pf_map_buffer", mod, parentTask, chunk, 12)
 		if ok and res then
@@ -869,7 +907,7 @@ function Pool:mapVector3(data: {Vector3}, mod: ModuleScript, parentTask: any?): 
 	return results
 end
 
-function Pool:mapInto(data: {any}, target: any, mod: ModuleScript, parentTask: any?)
+function Pool.mapInto(self: WorkerPool, data: {any}, target: any, mod: ModuleScript, parentTask: PFTask.Future?)
 	if typeof(target) ~= "SharedTable" then
 		error("mapInto requires a SharedTable target; writes to a plain table do not cross the actor boundary and are silently lost", 2)
 	end
@@ -896,7 +934,7 @@ function Pool:mapInto(data: {any}, target: any, mod: ModuleScript, parentTask: a
 	if failed then reportError(self, "mapInto failed") end
 end
 
-function Pool:mapBuffer(data: buffer, stride: number, mod: ModuleScript, parentTask: any?): {any}
+function Pool.mapBuffer(self: WorkerPool, data: buffer, stride: number, mod: ModuleScript, parentTask: PFTask.Future?): {any}
 	local n = buffer.len(data) // stride
 	if n == 0 then return {} end
 
@@ -908,7 +946,7 @@ function Pool:mapBuffer(data: buffer, stride: number, mod: ModuleScript, parentT
 		chunkSize = self.config.maxChunkSize
 	end
 
-	local results = table.create(n)
+	local results = table.create(n) :: {any}
 	runChunks(self, 1, n, chunkSize, parentTask, function(start, finish)
 		local offset = (start - 1) * stride
 		local byteSize = (finish - start + 1) * stride
@@ -923,7 +961,7 @@ function Pool:mapBuffer(data: buffer, stride: number, mod: ModuleScript, parentT
 	return results
 end
 
-function Pool:mapBufferOut(data: buffer, stride: number, outStride: number, mod: ModuleScript, parentTask: any?): buffer
+function Pool.mapBufferOut(self: WorkerPool, data: buffer, stride: number, outStride: number, mod: ModuleScript, parentTask: PFTask.Future?): buffer
 	local n = buffer.len(data) // stride
 	if n == 0 then return buffer.create(0) end
 
@@ -952,24 +990,24 @@ end
 
 -- Loads `mod` on every ready worker and waits (at most 5 s) for each to confirm. Only a module every worker
 -- loaded counts as warm.
-function Pool:prewarm(mod: ModuleScript)
+function Pool.prewarm(self: WorkerPool, mod: ModuleScript)
 	if self.warmed[mod] or self.dead then return end
 
-	local inflight = self.warmups[mod]
-	if inflight then
+	local existing = self.warmups[mod]
+	if existing then
 		-- another caller is already warming this module: wait for it
-		table.insert(inflight.threads, coroutine.running())
+		table.insert(existing.threads, coroutine.running())
 		coroutine.yield()
 		return
 	end
 
-	local actors = {}
+	local actors: {Actor} = {}
 	for idx, actor in self.workers do
 		if self.ready[idx] then table.insert(actors, actor) end
 	end
 	if #actors == 0 then return end
 
-	inflight = { threads = { coroutine.running() }, remaining = #actors, ok = true, done = false }
+	local inflight = { threads = { coroutine.running() }, remaining = #actors, ok = true, done = false }
 	local function complete(ok: boolean)
 		if inflight.done then return end
 		inflight.done = true
@@ -996,7 +1034,7 @@ function Pool:prewarm(mod: ModuleScript)
 	pcall(task.cancel, guard)
 end
 
-function Pool:destroy()
+function Pool.destroy(self: WorkerPool)
 	if self.dead then return end
 	self.dead = true
 
@@ -1023,7 +1061,7 @@ function Pool:destroy()
 			task.spawn(entry.thread, nil)
 		end
 	end
-	for _, warmup in self.warmups do warmup.complete(false) end
+	for _, warmup in self.warmups do if warmup then warmup.complete(false) end end
 
 	self.event:Destroy()
 	for _, a in self.workers do pcall(a.Destroy, a) end
@@ -1034,12 +1072,12 @@ function Pool:destroy()
 	table.clear(self.waiters)
 end
 
-function Pool:getSize() return self.size end
-function Pool:getFreeCount() return #self.free end
-function Pool:isClientPool() return game:GetService("RunService"):IsClient() end
+function Pool.getSize(self: WorkerPool) return self.size end
+function Pool.getFreeCount(self: WorkerPool) return #self.free end
+function Pool.isClientPool(self: WorkerPool) return game:GetService("RunService"):IsClient() end
 
 -- live pool telemetry
-function Pool:getStats()
+function Pool.getStats(self: WorkerPool)
 	local s = self.stats
 	local free = #self.free
 	local queued = 0

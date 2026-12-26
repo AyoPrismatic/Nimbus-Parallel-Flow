@@ -1,3 +1,5 @@
+--!strict
+--!optimize 2
 -- Serializer encode+decode medians. Run from a repo root: lune run test/benches/serializer
 -- It loads that root's src/, so running it from two checkouts compares them.
 local H = require("../harness")
@@ -5,7 +7,7 @@ local R = H.roblox
 local Serializer = H.fresh()
 
 local function payloads()
-	local p = {}
+	local p: {[string]: {any}} = {}
 	local function buf(n)
 		local b = buffer.create(n)
 		for i = 0, n - 1, 4 do buffer.writeu32(b, i, i * 2654435761 % 4294967296) end

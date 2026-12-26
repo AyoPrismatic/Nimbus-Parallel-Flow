@@ -1,60 +1,64 @@
+--!strict
+--!optimize 2
 -- A small stand-in for the Roblox runtime that ParallelFlow needs (Actors, BindableEvents, ObjectValues,
 -- RunService, Players), so pools can be tested in Lune. Each Actor loads fresh copies of the worker-side
 -- modules, like its own VM, and messages and events copy their arguments the way the engine does.
 -- "Parallel" code runs serially here: this checks scheduling and bookkeeping, not speed or thread safety.
 local fs = require("@lune/fs")
-local luau = require("@lune/luau")
-local roblox = require("@lune/roblox")
+local H = require("./harness")
+local roblox = H.roblox
 local taskLib = require("@lune/task")
 
 local M = {}
 local SRC = "src/ParallelFlow/"
 local builtinTypeof = typeof
 
-local Methods = {}
+type MockObject = {[string]: any}
+type Handler = (...any) -> ()
+local Methods: MockObject = {}
 local InstanceMT = {}
-InstanceMT.__index = function(t, k)
+InstanceMT.__index = function(t: MockObject, k: string)
 	if k == "Parent" then return rawget(t, "_parent") end
 	local m = Methods[k]
 	if m ~= nil then return m end
 	return rawget(t, "_children")[k]
 end
-InstanceMT.__newindex = function(t, k, v)
+InstanceMT.__newindex = function(t: MockObject, k: string, v: any)
 	if k == "Parent" then t:_setParent(v) else rawset(t, k, v) end
 end
 
-local created = {}
+local created: {[string]: number} = {}
 local function make(className: string, name: string?)
 	created[className] = (created[className] or 0) + 1
 	return setmetatable({__mockInstance = true, ClassName = className, Name = name or className,
 		_children = {}, _attributes = {}}, InstanceMT) :: any
 end
 
-function Methods:IsA(c)
+function Methods.IsA(self: MockObject, c)
 	return self.ClassName == c or (c == "BaseScript" and (self.ClassName == "Script" or self.ClassName == "LocalScript"))
 end
-function Methods:FindFirstChild(n) return rawget(self, "_children")[n] end
-function Methods:WaitForChild(n) return rawget(self, "_children")[n] end
-function Methods:SetAttribute(k, v) rawget(self, "_attributes")[k] = v end
-function Methods:GetAttribute(k) return rawget(self, "_attributes")[k] end
-function Methods:GetChildren()
+function Methods.FindFirstChild(self: MockObject, n) return rawget(self, "_children")[n] end
+function Methods.WaitForChild(self: MockObject, n) return rawget(self, "_children")[n] end
+function Methods.SetAttribute(self: MockObject, k, v) rawget(self, "_attributes")[k] = v end
+function Methods.GetAttribute(self: MockObject, k) return rawget(self, "_attributes")[k] end
+function Methods.GetChildren(self: MockObject)
 	local out = {}
 	for _, c in rawget(self, "_children") do table.insert(out, c) end
 	return out
 end
-function Methods:Destroy()
+function Methods.Destroy(self: MockObject)
 	rawset(self, "_destroyed", true)
 	self.Parent = nil
 end
-function Methods:_setParent(p)
-	local old = rawget(self, "_parent")
+function Methods._setParent(self: MockObject, p: MockObject?)
+	local old: MockObject? = rawget(self, "_parent")
 	if old then rawget(old, "_children")[self.Name] = nil end
 	rawset(self, "_parent", p)
 	if p then rawget(p, "_children")[self.Name] = self end
-	local onParent = rawget(self, "_onParent")
+	local onParent: Handler? = rawget(self, "_onParent")
 	if onParent and p then onParent(self) end
 end
-function Methods:Clone()
+function Methods.Clone(self: MockObject)
 	local c = make(self.ClassName, self.Name)
 	for k, v in self do if k ~= "_children" and k ~= "_attributes" and k ~= "_parent" then rawset(c, k, v) end end
 	rawset(c, "_children", {})
@@ -63,7 +67,7 @@ function Methods:Clone()
 	return c
 end
 
-local function deepCopy(v, seen)
+local function deepCopy(v: any, seen: {[any]: boolean?}?): any
 	local t = builtinTypeof(v)
 	if t == "buffer" then
 		local b = buffer.create(buffer.len(v))
@@ -81,23 +85,47 @@ local function deepCopy(v, seen)
 	return v
 end
 
-local function mockTypeof(v)
-	if type(v) == "table" and rawget(v, "__mockInstance") then return "Instance" end
-	if type(v) == "table" and rawget(v, "__sharedTable") then return "SharedTable" end
+local function mockTypeof(v: any)
+	if type(v) == "table" then
+		local obj = v :: MockObject
+		if rawget(obj, "__mockInstance") then return "Instance" end
+		if rawget(obj, "__sharedTable") then return "SharedTable" end
+	end
 	return builtinTypeof(v)
 end
 
 function M.new(options: {client: boolean?}?)
-	local opts = options or {}
-	local world = {log = {}, sends = {}, kernelRuns = {}, created = created}
-	local scheduler = table.clone(taskLib)
+	local client = options ~= nil and options.client == true
+	local world = {
+		log = {} :: {string},
+		sends = {} :: {{actor: MockObject, topic: string, args: {any}}},
+		kernelRuns = {} :: {[string]: number},
+		created = created,
+	}
+	local scheduler = table.clone(taskLib) :: MockObject
 	scheduler.synchronize = function() end
 	scheduler.desynchronize = function() end
 
-	local Instance = {}
-	local load
+	-- Lune 0.11.1 can keep the process alive after cancelling scheduled delays.
+	-- Drop the callback immediately and let the timer itself expire in the scheduler.
+	local timers: {[thread]: (() -> ())?} = {}
+	scheduler.delay = function(seconds: number, callback: () -> ())
+		local timer: thread
+		timer = taskLib.delay(seconds, function()
+			local pending = timers[timer]
+			timers[timer] = nil
+			if pending then pending() end
+		end)
+		timers[timer] = callback
+		return timer
+	end
+	scheduler.cancel = function(timer: thread)
+		timers[timer] = nil
+	end
 
-	local function requireModule(module)
+	local Instance = {}
+
+	local function requireModule(module: MockObject): any
 		if type(module) ~= "table" then error("mock require: not a module") end
 		if rawget(module, "__kernel") ~= nil then
 			if rawget(module, "__broken") then error("module failed to load: " .. module.Name) end
@@ -109,11 +137,10 @@ function M.new(options: {client: boolean?}?)
 		return module -- already a module value (a sibling table passed straight in)
 	end
 
-	local libraryRef
 	local game = {
-		GetService = function(_, name)
+		GetService = function(_, name: string): MockObject
 			if name == "RunService" then
-				return {IsClient = function() return opts.client == true end, IsServer = function() return opts.client ~= true end}
+				return {IsClient = function() return client end, IsServer = function() return not client end}
 			elseif name == "Players" then
 				return {LocalPlayer = world.localPlayer}
 			elseif name == "ServerScriptService" then
@@ -123,8 +150,13 @@ function M.new(options: {client: boolean?}?)
 		end,
 	}
 
-	load = function(file: string, scriptObj: any)
-		local ctx = {
+	local function load(file: string, scriptObj: MockObject): any
+		local ctx: MockObject = {
+			SharedTable = {new = function(data: {any})
+				local shared = table.clone(data) :: {[any]: any}
+				shared.__sharedTable = true
+				return shared
+			end},
 			script = scriptObj, require = requireModule, task = scheduler, typeof = mockTypeof, game = game,
 			Instance = Instance, Enum = roblox.Enum, Vector3 = roblox.Vector3, CFrame = roblox.CFrame,
 			warn = function(...) table.insert(world.log, "warn: " .. table.concat({...}, " ")) end,
@@ -136,7 +168,7 @@ function M.new(options: {client: boolean?}?)
 		-- readFile yields, so read before publishing ctx: another Actor may load in between.
 		local source = fs.readFile(SRC .. file)
 		_G.__PF_MOCK = ctx
-		return luau.load(header .. "; " .. source, {debugName = file})()
+		return H.loadSource(file, source, header .. "; ")
 	end
 
 	local function workerVM()
@@ -149,9 +181,9 @@ function M.new(options: {client: boolean?}?)
 	function Instance.new(className: string)
 		local inst = make(className)
 		if className == "Actor" then
-			local handlers = {}
+			local handlers: {[string]: Handler} = {}
 			rawset(inst, "BindToMessageParallel", function(_, topic, fn) handlers[topic] = fn end)
-			rawset(inst, "SendMessage", function(self, topic, ...)
+			rawset(inst, "SendMessage", function(self: MockObject, topic: string, ...: any)
 				local args = table.pack(...)
 				for i = 1, args.n do args[i] = deepCopy(args[i]) end
 				table.insert(world.sends, {actor = self, topic = topic, args = args})
@@ -161,15 +193,15 @@ function M.new(options: {client: boolean?}?)
 					if fn then fn(table.unpack(args, 1, args.n)) end
 				end)
 			end)
-			rawset(inst, "_onParent", function(self)
+			rawset(inst, "_onParent", function(self: MockObject)
 				if rawget(self, "_started") then return end
 				rawset(self, "_started", true)
-				local runner
+				local runner: MockObject?
 				for _, child in rawget(self, "_children") do
 					if child.ClassName == "Script" or child.ClassName == "LocalScript" then runner = child end
 				end
 				-- A Script never runs on the client, and a LocalScript never runs on the server.
-				if not runner or (opts.client == true) ~= (runner.ClassName == "LocalScript") then
+				if not runner or (client) ~= (runner.ClassName == "LocalScript") then
 					table.insert(world.log, "runner did not start in " .. self.Name)
 					return
 				end
@@ -179,7 +211,7 @@ function M.new(options: {client: boolean?}?)
 				end)
 			end)
 		elseif className == "BindableEvent" then
-			local connections = {}
+			local connections: {Handler} = {}
 			rawset(inst, "Event", {
 				Connect = function(_, fn)
 					table.insert(connections, fn)
@@ -187,8 +219,8 @@ function M.new(options: {client: boolean?}?)
 				end,
 				Wait = function()
 					local thread = coroutine.running()
-					local fn
-					fn = function(...)
+					local fn: Handler
+					fn = function(...: any)
 						local i = table.find(connections, fn); if i then table.remove(connections, i) end
 						taskLib.spawn(thread, ...)
 					end
@@ -196,7 +228,7 @@ function M.new(options: {client: boolean?}?)
 					return coroutine.yield()
 				end,
 			})
-			rawset(inst, "Fire", function(self, ...)
+			rawset(inst, "Fire", function(self: MockObject, ...: any)
 				if rawget(self, "_destroyed") then return end
 				local args = table.pack(...)
 				for i = 1, args.n do args[i] = deepCopy(args[i]) end
@@ -217,7 +249,8 @@ function M.new(options: {client: boolean?}?)
 	local serializer = load("Serializer.luau", {Parent = {TypeCodecs = codecs}})
 	local pftask = load("PFTask.luau", {Parent = {}})
 	local library = make("ModuleScript", "ParallelFlow")
-	for name, module in {Serializer = serializer, PFTask = pftask, TypeCodecs = codecs} do
+	local modules: MockObject = {Serializer = serializer, PFTask = pftask, TypeCodecs = codecs}
+	for name, module in modules do
 		local m = make("ModuleScript", name)
 		rawset(m, "__module", module)
 		m.Parent = library
@@ -227,7 +260,6 @@ function M.new(options: {client: boolean?}?)
 	make("Script", "Runner").Parent = engine
 	make("LocalScript", "ClientRunner").Parent = engine
 	make("ModuleScript", "Runtime").Parent = engine
-	libraryRef = library
 	world.library = library
 	world.Flow = load("../ParallelFlow.luau", library)
 	world.Serializer = serializer

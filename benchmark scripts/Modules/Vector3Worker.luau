@@ -1,5 +1,7 @@
+--!strict
+--!optimize 2
 -- Worker for Vector3 buffer processing
-return function(buf: buffer, offset: number)
+return @native function(buf: buffer, offset: number)
 	local v = Vector3.new(
 		buffer.readf32(buf, offset),
 		buffer.readf32(buf, offset + 4),

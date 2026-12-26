@@ -1,4 +1,6 @@
-return function(input: buffer, inOffset: number, output: buffer, outOffset: number)
+--!strict
+--!optimize 2
+return @native function(input: buffer, inOffset: number, output: buffer, outOffset: number)
 	local x = buffer.readf32(input, inOffset)
 	local y = buffer.readf32(input, inOffset + 4)
 	

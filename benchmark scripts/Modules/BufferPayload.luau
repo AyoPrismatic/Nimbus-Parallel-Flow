@@ -1,5 +1,7 @@
+--!strict
+--!optimize 2
 -- Read directly from buffer for efficiency
-return function(view: buffer, offset: number)
+return @native function(view: buffer, offset: number)
 	local x = buffer.readf32(view, offset)
 	local y = buffer.readf32(view, offset + 4)
 	

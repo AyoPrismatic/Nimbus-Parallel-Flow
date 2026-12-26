@@ -1,4 +1,5 @@
---!nonstrict
+--!strict
+--!optimize 2
 
 local RS           = game:GetService("ReplicatedStorage")
 local PF           = RS:WaitForChild("ParallelFlow")
@@ -14,9 +15,9 @@ local bufferPayload = Modules:WaitForChild("BufferPayload")
 
 
 local passed, failed = 0, 0
-local failures = {}
+local failures: {string} = {}
 
-local function check(name, cond, detail)
+local function check(name: string, cond: unknown, detail: unknown?)
 	if cond then
 		passed += 1
 	else
@@ -28,7 +29,7 @@ local function check(name, cond, detail)
 end
 
 
-local function approxEqual(a, b, tol)
+local function approxEqual(a: any, b: any, tol: number?): boolean
 	tol = tol or 1e-5
 	local ta, tb = typeof(a), typeof(b)
 	if ta ~= tb then return false end
@@ -71,7 +72,7 @@ local function approxEqual(a, b, tol)
 	end
 end
 
-local function arraysApproxEqual(a, b, tol)
+local function arraysApproxEqual(a: any, b: any, tol: number?): boolean
 	if type(a) ~= "table" or type(b) ~= "table" then return false end
 	if #a ~= #b then return false end
 	for i = 1, #a do
@@ -81,7 +82,7 @@ local function arraysApproxEqual(a, b, tol)
 end
 
 
-local function buffersF32Equal(a, b, tol)
+local function buffersF32Equal(a: buffer, b: buffer, tol: number?): boolean
 	if typeof(a) ~= "buffer" or typeof(b) ~= "buffer" then return false end
 	if buffer.len(a) ~= buffer.len(b) then return false end
 	local n = buffer.len(a) // 4
@@ -94,20 +95,20 @@ local function buffersF32Equal(a, b, tol)
 end
 
 
-local function makeNumbers(n)
-	local d = table.create(n)
+local function makeNumbers(n: number)
+	local d = table.create(n) :: {number}
 	for i = 1, n do d[i] = (i * 0.013) % 7 end
 	return d
 end
 
-local function makeVectors(n)
-	local d = table.create(n)
+local function makeVectors(n: number)
+	local d = table.create(n) :: {Vector3}
 	for i = 1, n do d[i] = Vector3.new((i * 0.13) % 9, (i * 0.07) % 5, (i * 0.21) % 3) end
 	return d
 end
 
-local function makeNestedTables(n)
-	local d = table.create(n)
+local function makeNestedTables(n: number)
+	local d = table.create(n) :: {{x: number, y: number, z: number, values: {number}}}
 	for i = 1, n do
 		d[i] = {
 			x = (i * 0.011) % 4,
@@ -119,7 +120,7 @@ local function makeNestedTables(n)
 	return d
 end
 
-local function makeNumberBuffer(n)
+local function makeNumberBuffer(n: number)
 	local buf = buffer.create(n * 8)
 	for i = 0, n - 1 do
 		buffer.writef32(buf, i * 8,     ((i + 1) * 0.013) % 7)
@@ -130,7 +131,7 @@ end
 
 print("A. Serializer round-trip")
 
-local function roundtrip(name, value, tol)
+local function roundtrip(name: string, value: any, tol: number?)
 	local ok, decoded = pcall(function()
 		return Serializer.decode(Serializer.encode(value))
 	end)
@@ -208,7 +209,7 @@ local function refHeavy(data)
 	return out
 end
 
-local function refVec3(data)
+local function refVec3(data: {Vector3})
 	local out = table.create(#data)
 	local b = buffer.create(12)
 	for i, v in data do
@@ -325,18 +326,14 @@ end
 print("C. Phase 1 features")
 
 do
-	if pool.getStats then
-		local s = pool:getStats()
-		local perWorkerSum = 0
-		if s.perWorker then for _, c in s.perWorker do perWorkerSum += c end end
-		check("getStats: size", s.size == 4, tostring(s.size))
-		check("getStats: dispatched > 0", (s.dispatched or 0) > 0, tostring(s.dispatched))
-		check("getStats: completed <= dispatched", (s.completed or 0) <= (s.dispatched or 0))
-		check("getStats: perWorker sums to dispatched", perWorkerSum == (s.dispatched or -1), perWorkerSum .. " vs " .. tostring(s.dispatched))
-		check("getStats: avgRoundTripMs is number >= 0", type(s.avgRoundTripMs) == "number" and s.avgRoundTripMs >= 0, tostring(s.avgRoundTripMs))
-	else
-		check("getStats exists", false, "Pool:getStats not implemented yet")
-	end
+	local s = pool:getStats()
+	local perWorkerSum = 0
+	if s.perWorker then for _, c in s.perWorker do perWorkerSum += c end end
+	check("getStats: size", s.size == 4, tostring(s.size))
+	check("getStats: dispatched > 0", (s.dispatched or 0) > 0, tostring(s.dispatched))
+	check("getStats: completed <= dispatched", (s.completed or 0) <= (s.dispatched or 0))
+	check("getStats: perWorker sums to dispatched", perWorkerSum == (s.dispatched or -1), perWorkerSum .. " vs " .. tostring(s.dispatched))
+	check("getStats: avgRoundTripMs is number >= 0", type(s.avgRoundTripMs) == "number" and s.avgRoundTripMs >= 0, tostring(s.avgRoundTripMs))
 end
 
 do
@@ -440,7 +437,7 @@ do
 
 	
 	local N = 400
-	local data = table.create(N)
+	local data = table.create(N) :: {number}
 	for i = 1, N do data[i] = i end
 	data[50] = -1; data[200] = -2; data[395] = -3
 	local badIdx = { [50] = true, [200] = true, [395] = true }

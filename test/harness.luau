@@ -1,7 +1,10 @@
+--!strict
+--!optimize 2
 -- Loads the library's ModuleScripts outside Roblox and records results by test id in test/tests.json.
 -- Run from the repo root: lune run test/spec
 local fs = require("@lune/fs")
-local roblox = require("@lune/roblox")
+-- Lune exposes Roblox constructors dynamically, outside its generated module type.
+local roblox = require("@lune/roblox") :: {[string]: any}
 local serde = require("@lune/serde")
 local taskLib = require("@lune/task")
 local luau = require("@lune/luau")
@@ -22,10 +25,16 @@ local HEADER = "local " .. table.concat(INJECTED, ", ") .. " = "
 for i, name in INJECTED do HEADER ..= (if i > 1 then ", " else "") .. "_G.__PF_CTX." .. name end
 HEADER ..= "; "
 
+-- Inject after the compiler directives so tests exercise the same optimization level as the package.
+function H.loadSource(file: string, source: string, header: string): any
+	local directives = assert(source:match("^(%-%-!strict\r?\n%-%-!optimize 2\r?\n)"), file .. ": missing directives")
+	return luau.load(directives .. header .. source:sub(#directives + 1), {debugName = file})()
+end
+
 -- Loads one module file as a ModuleScript would run: `script.Parent.<Name>` resolves to the given siblings.
 function H.load(file: string, siblings: {[string]: any}?, extra: {[string]: any}?)
 	local source = fs.readFile(SRC .. file)
-	local ctx = {
+	local ctx: {[string]: any} = {
 		script = {Parent = siblings or {}},
 		require = function(module) return module end,
 		task = taskLib,
@@ -43,10 +52,10 @@ function H.load(file: string, siblings: {[string]: any}?, extra: {[string]: any}
 		header ..= "; "
 	end
 	-- Any custom environment (setfenv or luau.load's) turns off builtin fastcalls, which would make benchmarks
-	-- several times slower than Roblox. So the Roblox globals arrive as locals on line 1 and the default
+	-- several times slower than Roblox. So the Roblox globals arrive as locals after the directives and the default
 	-- environment stays in place.
 	_G.__PF_CTX = ctx
-	return luau.load(header .. source, {debugName = file})()
+	return H.loadSource(file, source, header)
 end
 
 -- A fresh TypeCodecs + Serializer pair, like one VM requiring the library.
@@ -72,7 +81,7 @@ function H.test(id: string, name: string, fn: () -> ())
 end
 
 function H.finish(path: string?)
-	local counts = {pass = 0, fail = 0, known_failure = 0}
+	local counts: {[string]: number} = {pass = 0, fail = 0, known_failure = 0}
 	for _, id in order do
 		local r = results[id]
 		local key = if r.status == "pass" or string.find(r.status, "^pass") then "pass" else r.status

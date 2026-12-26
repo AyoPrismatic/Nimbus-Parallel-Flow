@@ -1,4 +1,5 @@
 --!strict
+--!optimize 2
 local lib = {}
 local TypeCodecs = require(script.Parent.TypeCodecs)
 
@@ -26,7 +27,7 @@ local CYCLE_CHECK_DEPTH = 64
 -- Each encode uses its own state (buf/size/pos) so concurrent or re-entrant
 -- encodes never corrupt a shared buffer. States are recycled via a small
 -- free-list to keep buffer reuse (no per-call allocation on the hot path).
-type EncState = { buf: buffer, size: number, pos: number, seen: {[any]: boolean} }
+type EncState = { buf: buffer, size: number, pos: number, seen: {[any]: boolean?} }
 local freeStates: {EncState} = {}
 
 local function acquire(): EncState
@@ -72,7 +73,7 @@ for _, name in TypeCodecs._builtinNames() do
 end
 
 -- make sure the encode state has enough space
-local function grow(st, n)
+local function grow(st: EncState, n: number)
 	if st.pos + n > st.size then
 		local new = math.max(math.floor(st.size * 1.5), st.pos + n)
 		local nb = buffer.create(new)
@@ -83,7 +84,8 @@ end
 
 -- Arrays (longer than 8) of only numbers, only Vector3s or only CFrames use a packed layout. Returns false,
 -- having written nothing, as soon as an element of another type turns up.
-local function writePacked(st, v, n: number): boolean
+@native
+local function writePacked(st: EncState, v: {any}, n: number): boolean
 	local first = v[1]
 	local start = st.pos
 	if type(first) == "number" then
@@ -107,9 +109,10 @@ local function writePacked(st, v, n: number): boolean
 		for i = 1, n do
 			local x = v[i]
 			if typeof(x) ~= "Vector3" then return false end
-			buffer.writef32(buf, pos, x.X)
-			buffer.writef32(buf, pos + 4, x.Y)
-			buffer.writef32(buf, pos + 8, x.Z)
+			local vectorValue: Vector3 = x
+			buffer.writef32(buf, pos, vectorValue.X)
+			buffer.writef32(buf, pos + 4, vectorValue.Y)
+			buffer.writef32(buf, pos + 8, vectorValue.Z)
 			pos += 12
 		end
 		buffer.writeu8(buf, start, T_AV3)
@@ -122,7 +125,7 @@ local function writePacked(st, v, n: number): boolean
 		for i = 1, n do
 			local x = v[i]
 			if typeof(x) ~= "CFrame" then return false end
-			local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = x:GetComponents()
+			local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = (x :: CFrame):GetComponents()
 			buffer.writef32(buf, pos, px); buffer.writef32(buf, pos + 4, py); buffer.writef32(buf, pos + 8, pz)
 			buffer.writef32(buf, pos + 12, r00); buffer.writef32(buf, pos + 16, r01); buffer.writef32(buf, pos + 20, r02)
 			buffer.writef32(buf, pos + 24, r10); buffer.writef32(buf, pos + 28, r11); buffer.writef32(buf, pos + 32, r12)
@@ -138,7 +141,7 @@ local function writePacked(st, v, n: number): boolean
 end
 
 -- write any value into the encode state's buffer
-local function write(st, v, depth: number)
+local function write(st: EncState, v: any, depth: number)
 	local t = type(v)
 
 	-- Scalars check space inline and keep buf/pos in locals: they are most of the values in records.
@@ -178,7 +181,7 @@ local function write(st, v, depth: number)
 		st.pos = pos + 5 + len
 	elseif t == "table" then
 		depth += 1
-		local seen = nil
+		local seen: {[any]: boolean?}? = nil
 		if depth > CYCLE_CHECK_DEPTH then
 			seen = st.seen
 			if seen[v] then error("Serializer: cannot encode a table that contains itself", 0) end
@@ -225,14 +228,14 @@ local function write(st, v, depth: number)
 				st.pos += 1 + stride
 			else
 				-- variable length: the codec says how many bytes it writes
-				local size = codec.size(v)
+				local size = (codec.size :: (any) -> number)(v)
 				grow(st, 1 + size)
 				buffer.writeu8(st.buf, st.pos, info.id)
 				codec.encode(st.buf, st.pos + 1, v)
 				st.pos += 1 + size
 			end
 		elseif codec and #typeName < 256 then
-			local stride = if codec.stride > 0 then codec.stride else codec.size(v)
+			local stride = if codec.stride > 0 then codec.stride else (codec.size :: (any) -> number)(v)
 			local len = #typeName
 			grow(st, 6 + len + stride)
 			buffer.writeu8(st.buf, st.pos, T_CUSTOM)
@@ -248,8 +251,18 @@ local function write(st, v, depth: number)
 	end
 end
 
+@native
+local function readNumbers(buf: buffer, offset: number, n: number): ({number}, number)
+	local res = table.create(n) :: {number}
+	for i = 1, n do
+		res[i] = buffer.readf64(buf, offset)
+		offset += 8
+	end
+	return res, offset
+end
+
 -- read value from buffer
-local function read(buf, offset)
+local function read(buf: buffer, offset: number): (any, number)
 	local id = buffer.readu8(buf, offset)
 	offset += 1
 
@@ -272,9 +285,7 @@ local function read(buf, offset)
 		return res, offset
 	elseif id == T_ANUM then
 		local n = buffer.readu32(buf, offset); offset += 4
-		local res = table.create(n)
-		for i = 1, n do res[i] = buffer.readf64(buf, offset); offset += 8 end
-		return res, offset
+		return readNumbers(buf, offset, n)
 	elseif id == T_BUF then
 		local n = buffer.readu32(buf, offset); offset += 4
 		local res = buffer.create(n); buffer.copy(res, 0, buf, offset, n)
@@ -352,7 +363,7 @@ local function read(buf, offset)
 	return nil, offset
 end
 
-function lib.encode(v, startIdx, endIdx)
+function lib.encode(v: any, startIdx: number?, endIdx: number?): buffer
 	local st = acquire()
 	if startIdx and endIdx and type(v) == "table" then
 		local n = endIdx - startIdx + 1
@@ -408,29 +419,32 @@ function lib.encode(v, startIdx, endIdx)
 	return res
 end
 
-function lib.decode(buf)
+function lib.decode(buf: buffer): any
 	local v = read(buf, 0)
 	return v
 end
 
-function lib.packNumbers(data)
+@native
+function lib.packNumbers(data: {number}): buffer
 	local n = #data
 	local res = buffer.create(n * 8)
 	for i = 1, n do buffer.writef64(res, (i-1)*8, data[i]) end
 	return res
 end
 
-function lib.packVector3s(data)
+@native
+function lib.packVector3s(data: {Vector3}): buffer
 	local n = #data
 	local res = buffer.create(n * 12)
 	for i = 1, n do
-		local v = data[i]; local off = (i-1)*12
+		local v: Vector3 = data[i]
+		local off = (i-1)*12
 		buffer.writef32(res, off, v.X); buffer.writef32(res, off + 4, v.Y); buffer.writef32(res, off + 8, v.Z)
 	end
 	return res
 end
 
-function lib.estimateSize(v)
+function lib.estimateSize(v: any): number
 	local t = type(v)
 	if t == "number" then return 9
 	elseif t == "boolean" then return 2
@@ -443,7 +457,7 @@ function lib.estimateSize(v)
 		local typeName = typeof(v)
 		local codec = registry[typeName]
 		if codec then
-			local size = if codec.stride > 0 then codec.stride else codec.size(v)
+			local size = if codec.stride > 0 then codec.stride else (codec.size :: (any) -> number)(v)
 			return (if typeMap[typeName] then 1 else 6 + #typeName) + size
 		end
 	end

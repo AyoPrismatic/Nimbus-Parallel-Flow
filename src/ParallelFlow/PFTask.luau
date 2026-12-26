@@ -1,10 +1,24 @@
 --!strict
+--!optimize 2
 local Task = {}
 Task.__index = Task
 
 -- represents a running parallel task / future
 
-function Task.new(id)
+type Callback = (any, boolean) -> ()
+type State = {
+	id: any,
+	cancelled: boolean,
+	completed: boolean,
+	ok: boolean,
+	result: any,
+	errors: {{index: number, message: string}}?,
+	_onComplete: {Callback}?,
+	_waiters: {thread}?,
+}
+export type Future = typeof(setmetatable({} :: State, Task))
+
+function Task.new(id: any?): Future
 	local self = setmetatable({
 		id = id,
 		cancelled = false,
@@ -13,11 +27,11 @@ function Task.new(id)
 		result = nil,
 		_onComplete = nil,
 		_waiters = nil, -- threads parked in :Await()/:Wait()
-	}, Task)
+	} :: State, Task)
 	return self
 end
 
-local function wake(self)
+local function wake(self: Future)
 	if self._waiters then
 		local ws = self._waiters
 		self._waiters = nil
@@ -27,37 +41,38 @@ local function wake(self)
 	end
 end
 
-function Task:Cancel()
+function Task.Cancel(self: Future)
 	if self.completed then return end
 	self.cancelled = true
 	self._onComplete = nil -- a cancelled task never settles, so its callbacks can't run
 	wake(self) -- unblock anyone waiting
 end
 
-function Task:IsCancelled()
+function Task.IsCancelled(self: Future)
 	return self.cancelled
 end
 
-function Task:IsCompleted()
+function Task.IsCompleted(self: Future)
 	return self.completed
 end
 
 -- Yields until the task settles and RETURNS the result (nil if cancelled/failed).
-function Task:Await()
+function Task.Await(self: Future)
 	if not self.completed and not self.cancelled then
-		self._waiters = self._waiters or {}
-		table.insert(self._waiters, coroutine.running())
+		local waiters = self._waiters or {}
+		self._waiters = waiters
+		table.insert(waiters, coroutine.running())
 		coroutine.yield()
 	end
 	return self.result
 end
 
 -- Backward-compatible: yields until settled, no return value.
-function Task:Wait()
+function Task.Wait(self: Future)
 	self:Await()
 end
 
-function Task:_finish(res, ok)
+function Task._finish(self: Future, res: any, ok: boolean)
 	if self.completed or self.cancelled then return end
 	self.completed = true
 	self.result = res
@@ -70,7 +85,7 @@ function Task:_finish(res, ok)
 	wake(self)
 end
 
-function Task:OnComplete(fn)
+function Task.OnComplete(self: Future, fn: Callback)
 	-- if already settled, fire immediately
 	if self.completed and not self.cancelled then
 		task.spawn(fn, self.result, self.ok)

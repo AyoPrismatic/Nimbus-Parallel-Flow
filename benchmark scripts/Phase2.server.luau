@@ -1,4 +1,5 @@
---!nonstrict
+--!strict
+--!optimize 2
 
 local RS           = game:GetService("ReplicatedStorage")
 local ParallelFlow = require(RS:WaitForChild("ParallelFlow"))
@@ -7,24 +8,24 @@ local heavyModule  = Modules:WaitForChild("Heavy")
 
 local RUNS, WARMUP = 8, 2
 
-local function avg(t)
+local function avg(t: {number})
 	local s = 0
 	for _, v in t do s += v end
 	return s / #t
 end
-local function median(t)
+local function median(t: {number})
 	local c = table.clone(t); table.sort(c)
 	local n = #c
 	return n % 2 == 0 and (c[n // 2] + c[n // 2 + 1]) / 2 or c[math.ceil(n / 2)]
 end
-local function stddev(t, m)
+local function stddev(t: {number}, m: number)
 	local s = 0
 	for _, v in t do s += (v - m) ^ 2 end
 	return math.sqrt(s / #t)
 end
-local function measure(fn)
-	for _ = 1, WARMUP do fn() task.wait() end
-	local times = table.create(RUNS)
+local function measure(fn: () -> ())
+	for _ = 1, WARMUP do fn(); task.wait() end
+	local times = table.create(RUNS) :: {number}
 	for i = 1, RUNS do
 		local t0 = os.clock()
 		fn()
@@ -33,7 +34,7 @@ local function measure(fn)
 	end
 	return times
 end
-local function row(label, times, baseMean)
+local function row(label: string, times: {number}, baseMean: number?)
 	local m = avg(times)
 	print(string.format("  %-28s | %8.2f | %8.2f | %8.2f | %s",
 		label, m, median(times), stddev(times, m),
@@ -41,12 +42,12 @@ local function row(label, times, baseMean)
 end
 
 local heavyFn = require(heavyModule)
-local function makeNumbers(n)
-	local d = table.create(n)
+local function makeNumbers(n: number)
+	local d = table.create(n) :: {number}
 	for i = 1, n do d[i] = (i * 0.013) % 7 end
 	return d
 end
-local function refSeq(data)
+local function refSeq(data: {number})
 	local out = table.create(#data)
 	for i, v in data do out[i] = heavyFn(v) end
 	return out
@@ -80,7 +81,6 @@ end
 local s = adaptivePool:getStats()
 local w = s.costModel and s.costModel[heavyModule.Name] or 0
 local L = s.latencyFloorMs
-local P = s.size
 print("Cost Model Stats:")
 print(string.format("  per-element cost w = %.5f ms", w))
 print(string.format("  round-trip floor L = %.3f ms", L))

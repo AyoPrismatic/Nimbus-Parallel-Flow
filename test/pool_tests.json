@@ -2,7 +2,7 @@
   "counts": {
     "fail": 0,
     "known_failure": 0,
-    "pass": 22
+    "pass": 24
   },
   "results": {
     "P01": {
@@ -91,6 +91,14 @@
     },
     "P22": {
       "name": "workers whose runner can't start never take jobs, and those jobs fail after the timeout",
+      "status": "pass"
+    },
+    "P23": {
+      "name": "shared map promotes each row and preserves chunk-local failures at their global index",
+      "status": "pass"
+    },
+    "P24": {
+      "name": "mapInto uses global offsets for shared input and reports a failed chunk",
       "status": "pass"
     }
   }

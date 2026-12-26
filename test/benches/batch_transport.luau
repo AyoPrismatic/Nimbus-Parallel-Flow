@@ -1,3 +1,5 @@
+--!strict
+--!optimize 2
 -- Serializer work a submit batch of buffers used to do per round trip, which the raw path skips:
 -- main thread encode(args) + decode(results), worker decode(args) + encode(results).
 -- The engine's own message copy happens either way and isn't measured here.

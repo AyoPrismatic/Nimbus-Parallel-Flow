@@ -1,5 +1,7 @@
+--!strict
+--!optimize 2
 -- Worker for nested table processing
-return function(t: any)
+return @native function(t: {x: number, y: number, z: number, values: {number}})
 	local sum = t.x + t.y + t.z
 	for j = 1, #t.values do
 		sum = sum + t.values[j] * 100

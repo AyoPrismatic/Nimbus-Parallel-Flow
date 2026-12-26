@@ -1,3 +1,5 @@
+--!strict
+--!optimize 2
 --[[
 ParallelFlow V20 by Nimbus Systems
 

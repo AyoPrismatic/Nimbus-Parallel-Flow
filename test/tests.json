@@ -2,7 +2,7 @@
   "counts": {
     "fail": 0,
     "known_failure": 0,
-    "pass": 53
+    "pass": 54
   },
   "results": {
     "C01": {
@@ -95,6 +95,10 @@
     },
     "R07": {
       "name": "a ColorSequence and NumberSequence with 20 keypoints round-trip",
+      "status": "pass"
+    },
+    "R08": {
+      "name": "Faces use the original bit order for all 64 combinations",
       "status": "pass"
     },
     "S01": {

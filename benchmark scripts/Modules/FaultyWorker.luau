@@ -1,5 +1,7 @@
+--!strict
+--!optimize 2
 -- Worker that errors on negative inputs
-return function(x: number): number
+return @native function(x: number): number
 	if x < 0 then
 		error("negative input not allowed: " .. x)
 	end

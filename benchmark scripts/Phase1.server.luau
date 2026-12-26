@@ -1,4 +1,5 @@
---!nonstrict
+--!strict
+--!optimize 2
 
 local RS           = game:GetService("ReplicatedStorage")
 local ParallelFlow = require(RS:WaitForChild("ParallelFlow"))
@@ -7,28 +8,28 @@ local skewed       = Modules:WaitForChild("SkewedWorker")
 
 local RUNS, WARMUP = 8, 2
 
-local function avg(t)
+local function avg(t: {number})
 	local s = 0
 	for _, v in t do s += v end
 	return s / #t
 end
 
-local function median(t)
+local function median(t: {number})
 	local c = table.clone(t)
 	table.sort(c)
 	local n = #c
 	return n % 2 == 0 and (c[n // 2] + c[n // 2 + 1]) / 2 or c[math.ceil(n / 2)]
 end
 
-local function stddev(t, m)
+local function stddev(t: {number}, m: number)
 	local s = 0
 	for _, v in t do s += (v - m) ^ 2 end
 	return math.sqrt(s / #t)
 end
 
-local function measure(fn)
-	for _ = 1, WARMUP do fn() task.wait() end
-	local times = table.create(RUNS)
+local function measure(fn: () -> ())
+	for _ = 1, WARMUP do fn(); task.wait() end
+	local times = table.create(RUNS) :: {number}
 	for i = 1, RUNS do
 		local t0 = os.clock()
 		fn()
@@ -38,7 +39,7 @@ local function measure(fn)
 	return times
 end
 
-local function row(label, times, baseMean)
+local function row(label: string, times: {number}, baseMean: number?)
 	local m = avg(times)
 	print(string.format("  %-32s | %8.2f | %8.2f | %8.2f | %s",
 		label, m, median(times), stddev(times, m),
@@ -46,14 +47,14 @@ local function row(label, times, baseMean)
 end
 
 -- Ramp up cost with index (skewed workload)
-local function makeSkewed(n)
-	local d = table.create(n)
+local function makeSkewed(n: number)
+	local d = table.create(n) :: {number}
 	for i = 1, n do d[i] = i / n end
 	return d
 end
 
 local skewFn = require(skewed)
-local function refSeq(data)
+local function refSeq(data: {number})
 	local out = table.create(#data)
 	for i, v in data do out[i] = skewFn(v) end
 	return out

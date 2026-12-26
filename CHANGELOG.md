@@ -5,7 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## ayoprismatic/nimbus-parallel-flow 1.0.1 (unreleased)
+## ayoprismatic/nimbus-parallel-flow 1.0.2
+
+- Enabled strict Luau and optimization level 2. Added types for pools, futures, codecs, and worker messages.
+- Enabled native compilation for numeric buffer loops and Vector3 packing. The wire format and public API are unchanged.
+- Reused callbacks in shared maps and `mapInto` and removed temporary lookup tables from `Faces` decoding.
+- Added regression checks for all 64 `Faces` masks, shared map errors, and chunk offsets.
+- Updated the offline test harness to preserve compiler directives and let Lune exit after pool tests.
+- Aligned the sequential and worker payload benchmarks so both run the same computation.
+
+## ayoprismatic/nimbus-parallel-flow 1.0.1
 
 - Reduced scalar encoding overhead for records and nested tables without changing the wire format or public API.
 
